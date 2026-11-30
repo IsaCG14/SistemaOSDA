@@ -20,9 +20,13 @@ class AuthorizationTests(unittest.TestCase):
             TELEGRAM_DOCUMENT_TOPIC_ID="3073",
         )
 
-    def test_main_chat_of_allowed_group_is_accepted(self):
+    def test_main_chat_of_allowed_group_is_rejected(self):
         with patch.object(handlers, "get_settings_instance", return_value=self.settings):
-            self.assertTrue(handlers.is_authorized(-1001818577830, 1630681340, None))
+            self.assertFalse(handlers.is_authorized(-1001818577830, 1630681340, None))
+
+    def test_general_topic_is_rejected(self):
+        with patch.object(handlers, "get_settings_instance", return_value=self.settings):
+            self.assertFalse(handlers.is_authorized(-1001818577830, 1630681340, 1))
 
     def test_document_topic_remains_accepted(self):
         with patch.object(handlers, "get_settings_instance", return_value=self.settings):

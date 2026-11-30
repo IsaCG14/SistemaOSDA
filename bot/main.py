@@ -14,6 +14,7 @@ import logging
 # Import telegram modules here to ensure path is set first
 from telegram.ext import (
     Application,
+    ApplicationHandlerStop,
     CommandHandler,
     MessageHandler,
     CallbackQueryHandler,
@@ -29,6 +30,35 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
 logger = logging.getLogger(__name__)
+
+
+async def _enforce_topic(update, context):
+    """Bloquear cualquier update que no venga del topic documental configurado.
+
+    Se ejecuta antes que todos los handlers (grupo -1) para que ni los comandos,
+    ni los botones inline, ni las correcciones por texto puedan responder fuera
+    del topic 3073.
+    """
+    from bot.core.config import get_settings_instance
+
+    topic_raw = get_settings_instance().TELEGRAM_DOCUMENT_TOPIC_ID
+    if not topic_raw:
+        return  # compatibilidad: no hay topic configurado
+
+    try:
+        topic_id = int(topic_raw)
+    except (ValueError, TypeError):
+        logger.error("TELEGRAM_DOCUMENT_TOPIC_ID debe ser numérico; se bloquean todos los updates")
+        raise ApplicationHandlerStop
+
+    message = update.effective_message
+    if message is None:
+        return  # updates sin mensaje (ej. inline) no escriben en el grupo
+
+    thread_id = getattr(message, "message_thread_id", None)
+    if thread_id != topic_id:
+        logger.info(f"UPDATE ignorado: fuera del topic {topic_id} (thread={thread_id})")
+        raise ApplicationHandlerStop
 
 
 async def setup_application(polling):
@@ -107,8 +137,14 @@ async def setup_application(polling):
             f"text={repr(msg.text[:80]) if msg and msg.text else '(no texto)'}"
         )
 
-    application.add_handler(TypeHandler(object, _log_update), group=-1)
-    
+    # PTB procesa como máximo UN handler por grupo: el log y el guard van en
+    # grupos propios y anteriores para no consumir los handlers del grupo 0.
+    application.add_handler(TypeHandler(object, _log_update), group=-2)
+
+    # Guard de topic: ApplicationHandlerStop impide que cualquier handler
+    # posterior responda fuera del topic documental configurado.
+    application.add_handler(TypeHandler(object, _enforce_topic), group=-1)
+
     # Handlers de comandos
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("ayuda", ayuda_command))

@@ -17,6 +17,54 @@ logger = logging.getLogger(__name__)
 CORRECTION_FIELD_KEY = "correction_field"
 
 
+def _normalize_text(value: str) -> str:
+    """Minúsculas y sin acentos para comparar lenguaje natural."""
+    import unicodedata
+    return "".join(
+        c for c in unicodedata.normalize("NFD", value.lower())
+        if not unicodedata.combining(c)
+    )
+
+
+# Alias en lenguaje natural -> código real de la columna tipo_doc_codigo.
+_TIPO_ALIASES = {
+    "memo": "MEMO", "memos": "MEMO",
+    "memorandum": "MEMO", "memorandums": "MEMO", "memoranda": "MEMO",
+    "oficio": "OFICIO", "oficios": "OFICIO",
+    "circular": "CIRCULAR", "circulares": "CIRCULAR",
+    "informe": "INFORME", "informes": "INFORME",
+    "nota": "NOTA", "notas": "NOTA",
+    "acta": "ACTA", "actas": "ACTA",
+    "resolucion": "RESOLUCION", "resoluciones": "RESOLUCION",
+    "solicitud": "SOLICITUD", "solicitudes": "SOLICITUD",
+    "recibo": "RECIBO", "recibos": "RECIBO",
+    "otro": "OTRO", "otros": "OTRO", "otra": "OTRO", "otras": "OTRO",
+}
+
+# Alias en lenguaje natural -> estado. "EN_TRAMITE" lleva guion bajo en BD,
+# pero en una pregunta se escribe "en trámite" o "trámite".
+_ESTADO_ALIASES = {
+    "recibido": "RECIBIDO", "recibidos": "RECIBIDO", "recibidas": "RECIBIDO",
+    "en tramite": "EN_TRAMITE", "tramite": "EN_TRAMITE", "tramites": "EN_TRAMITE",
+    "respondido": "RESPONDIDO", "respondidos": "RESPONDIDO", "respondidas": "RESPONDIDO",
+    "archivado": "ARCHIVADO", "archivados": "ARCHIVADO", "archivadas": "ARCHIVADO",
+    "derivado": "DERIVADO", "derivados": "DERIVADO", "derivadas": "DERIVADO",
+    "rechazado": "RECHAZADO", "rechazados": "RECHAZADO", "rechazadas": "RECHAZADO",
+    "extraviado": "EXTRAVIADO", "extraviados": "EXTRAVIADO", "extraviadas": "EXTRAVIADO",
+}
+
+
+def _detectar_por_alias(pregunta_norm: str, aliases: Dict[str, str]) -> Optional[str]:
+    """Buscar el alias más específico (frase más larga) en la pregunta."""
+    matches = []
+    for alias, codigo in aliases.items():
+        match = re.search(rf"\b{re.escape(alias)}\b", pregunta_norm)
+        if match:
+            matches.append((match.start(), -len(alias), codigo))
+    return sorted(matches)[0][2] if matches else None
+
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Comando /start - Bienvenida."""
     thread_id = update.message.message_thread_id
@@ -114,15 +162,15 @@ async def pendientes_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     from bot.core.backend_client import consultar_documentos
     
     try:
-        docs = await consultar_documentos(limit=1000)
+        docs, total = await consultar_documentos(limit=10, return_count=True)
         
-        if docs:
-            texto = f"⏳ **Documentos pendientes ({len(docs)}):**\n\n"
+        if total:
+            texto = f"⏳ **Documentos pendientes ({total}):**\n\n"
             for d in docs[:10]:
                 texto += f"• `{d.get('correlativo', 'N/A')}` - {d.get('asunto', 'Sin asunto')[:50]}\n"
                 texto += f"  📅 Recibido: {d.get('fecha_recepcion', 'N/A')} | 🏢 {d.get('oficina_origen_sigla', 'N/A')} → {d.get('oficina_destino_sigla', 'N/A')}\n"
-            if len(docs) > 10:
-                texto += f"\n... y {len(docs) - 10} más"
+            if total > 10:
+                texto += f"\n... y {total - 10} más"
         else:
             texto = "✅ No hay documentos pendientes."
         
@@ -247,6 +295,7 @@ async def _listar_documentos(
     titulo: str,
     pagina: int = 0,
     editar_mensaje=None,
+    nota: Optional[str] = None,
 ):
     """Listar documentos paginados. Responde al mensaje o edita uno existente (paginacion)."""
     try:
@@ -276,6 +325,8 @@ async def _listar_documentos(
         return
 
     texto = f"📋 **{titulo}** — pág {pagina + 1}\n\n"
+    if nota:
+        texto += f"🧠 {nota}\n\n"
     for i, d in enumerate(docs, start=1):
         texto += _fmt_doc_line(d, pagina * PAGE_SIZE + i)
     if not hay_mas and pagina > 0:
@@ -484,6 +535,197 @@ async def resumen_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(texto, parse_mode="Markdown")
 
 
+def _mensaje_fuera_ambito() -> str:
+    """Respuesta estandar cuando la pregunta no es documental."""
+    return (
+        "🤖 **Solo consultas relacionadas con documentos**\n\n"
+        "Este bot está diseñado para consultar información sobre documentos, "
+        "memos, oficios, correlativos, estados, oficinas, etc.\n\n"
+        "**Ejemplos de lo que puedo hacer:**\n"
+        "• `/consulta cuantos memos para OGH`\n"
+        "• `/consulta cuantos oficios pendientes en OTIC`\n"
+        "• `/consulta cuantos documentos de JUR este mes`\n"
+        "• `/consulta cual es el ultimo correlativo de OTIC MEMO`\n"
+        "• `/consulta cuantos informes archivados`\n\n"
+        "Para otras consultas, por favor contacta al administrador."
+    )
+
+
+def _filtros_desde_plan(plan: Dict[str, Any]) -> Dict[str, Any]:
+    """Copia solo filtros conocidos: la IA nunca controla parametros arbitrarios."""
+    filtros_raw = plan.get("filtros") or {}
+    claves = (
+        "tipo_documento", "estado", "oficina", "oficina_origen", "oficina_destino",
+        "fecha_desde", "fecha_hasta", "search",
+    )
+    return {c: filtros_raw[c] for c in claves if filtros_raw.get(c)}
+
+
+def _resumen_filtros(filtros: Dict[str, Any], numeros=None) -> str:
+    partes = []
+    for clave, etiqueta in (
+        ("tipo_documento", ""), ("estado", ""),
+        ("oficina", "de"), ("oficina_origen", "de"), ("oficina_destino", "para"),
+    ):
+        valor = filtros.get(clave)
+        if valor:
+            partes.append(valor if not etiqueta else f"{etiqueta} {valor}")
+    if filtros.get("fecha_desde") or filtros.get("fecha_hasta"):
+        partes.append(f"desde {filtros.get('fecha_desde') or '...'} hasta {filtros.get('fecha_hasta') or '...'}")
+    if numeros:
+        partes.append("Nº " + ", ".join(str(n) for n in numeros))
+    if filtros.get("search"):
+        partes.append(f"“{filtros['search']}”")
+    return " ".join(partes)
+
+
+def _ficha_doc_texto(d: Dict[str, Any]) -> str:
+    """Ficha compacta para la intención 'último' (un solo documento)."""
+    texto = (
+        f"📄 **{d.get('correlativo', 'N/A')}** "
+        f"({d.get('tipo_doc_codigo') or d.get('tipo_documento') or '?'})\n"
+        f"📅 Doc: {_fmt_fecha(d.get('fecha_documento'))} | "
+        f"Rec: {_fmt_fecha(d.get('fecha_recepcion'))}\n"
+        f"🏢 {d.get('oficina_origen_sigla') or '?'} → {d.get('oficina_destino_sigla') or '?'}\n"
+        f"📝 {d.get('asunto') or 'Sin asunto'}\n"
+        f"📌 Estado: {d.get('estado', '?')}\n"
+    )
+    if d.get("remitente"):
+        texto += f"👤 {d['remitente']}\n"
+    return texto
+
+
+async def _consultar_por_numeros(
+    consultar_documentos,
+    filtros: Dict[str, Any],
+    numeros,
+    order: Optional[str] = None,
+) -> list:
+    """Consultar cada número de correlativo y juntar los documentos sin repetir."""
+    vistos = set()
+    documentos = []
+    for numero in numeros:
+        parametros = dict(filtros)
+        parametros["numero_correlativo"] = numero
+        if order:
+            parametros["order"] = order
+        pagina = await consultar_documentos(**parametros, limit=50)
+        for doc in pagina:
+            correlativo = (doc.get("correlativo") or "").upper()
+            if correlativo and correlativo not in vistos:
+                vistos.add(correlativo)
+                documentos.append(doc)
+    return documentos
+
+
+async def _ejecutar_plan(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    args,
+    plan: Dict[str, Any],
+):
+    """Ejecuta el plan de la IA con las funciones deterministas existentes."""
+    from bot.core.backend_client import consultar_documentos, detectar_huecos_correlativo
+
+    filtros = _filtros_desde_plan(plan)
+    numeros = plan.get("numeros_correlativo") or []
+    intencion = plan.get("intencion") or "listar"
+    explicacion = (plan.get("explicacion") or "").strip()
+    encabezado = f"🧠 **Consulta: {' '.join(args)}**\n"
+    if explicacion:
+        encabezado += f"_{explicacion}_\n"
+    resumen = _resumen_filtros(filtros, numeros)
+
+    if intencion == "ultimo":
+        if numeros:
+            docs = await _consultar_por_numeros(
+                consultar_documentos, filtros, numeros,
+                order=plan.get("orden") or "fecha_documento.desc",
+            )
+            docs.sort(key=lambda d: d.get("fecha_documento") or "", reverse=True)
+            docs = docs[:1]
+        else:
+            docs = await consultar_documentos(
+                **filtros,
+                order=plan.get("orden") or "fecha_documento.desc",
+                limit=1,
+            )
+        if docs:
+            texto = encabezado + "\n" + _ficha_doc_texto(docs[0])
+        else:
+            texto = encabezado + "\n📭 No hay documentos que coincidan con la consulta."
+        await update.message.reply_text(texto, parse_mode="Markdown")
+        return
+
+    if intencion == "conteo":
+        if numeros:
+            docs = await _consultar_por_numeros(consultar_documentos, filtros, numeros)
+            total = len(docs)
+        else:
+            _docs, total = await consultar_documentos(**filtros, limit=1, return_count=True)
+        texto = encabezado + f"\n📊 **Total: {total}**"
+        if resumen:
+            texto += f" ({resumen})"
+        await update.message.reply_text(texto + "\n", parse_mode="Markdown")
+        return
+
+    if intencion == "huecos":
+        oficina = filtros.get("oficina") or filtros.get("oficina_origen")
+        tipo = filtros.get("tipo_documento")
+        if not oficina or not tipo:
+            texto = encabezado + (
+                "\n❌ Para consultar huecos necesito oficina y tipo "
+                "(ej: `/consulta huecos de MEMO en OTIC`)."
+            )
+            await update.message.reply_text(texto, parse_mode="Markdown")
+            return
+        resultado = await detectar_huecos_correlativo(oficina, tipo)
+        if resultado["total_registrados"] == 0:
+            texto = encabezado + f"\n📭 No hay {tipo}s registrados para {oficina}."
+        else:
+            huecos = resultado["huecos"]
+            texto = encabezado + (
+                f"\n🔍 **Huecos {tipo} - {oficina}**\n"
+                f"📋 Registrados: {resultado['total_registrados']} · "
+                f"🔢 Máximo: {resultado['max_secuencia']} · "
+                f"❌ Faltantes: {len(huecos)}\n"
+            )
+            if huecos:
+                primeros = ", ".join(str(h) for h in huecos[:20])
+                texto += f"\nSecuencias faltantes: `{primeros}`"
+                if len(huecos) > 20:
+                    texto += f" ... y {len(huecos) - 20} más"
+            else:
+                texto += "\n✅ Numeración completa."
+        await update.message.reply_text(texto, parse_mode="Markdown")
+        return
+
+    if numeros:
+        docs = await _consultar_por_numeros(consultar_documentos, filtros, numeros)
+        if docs:
+            texto = encabezado + "\n📄 **Documentos encontrados:**\n\n"
+            for i, doc in enumerate(docs, start=1):
+                texto += _fmt_doc_line(doc, i)
+            await update.message.reply_text(texto, parse_mode="Markdown")
+        else:
+            await update.message.reply_text(
+                encabezado + "\n📭 No hay documentos con esos números de correlativo.",
+                parse_mode="Markdown",
+            )
+        return
+
+    if intencion == "buscar" and not filtros.get("search"):
+        texto = encabezado + "\n❌ No pude identificar el término a buscar. Ej: `/consulta busca presupuesto`."
+        await update.message.reply_text(texto, parse_mode="Markdown")
+        return
+
+    await _listar_documentos(
+        update, context, filtros,
+        f"Consulta: {' '.join(args)}",
+        nota=explicacion or None,
+    )
+
+
 async def consulta_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Comando /consulta <pregunta> - Consultas en lenguaje natural."""
     if not is_authorized(update.effective_chat.id, update.effective_user.id, update.message.message_thread_id):
@@ -492,8 +734,9 @@ async def consulta_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args
     if not args:
         await update.message.reply_text(
-            "Uso: `/consulta <pregunta>`\n"
+            "Uso: `/consulta <pregunta>` (la IA decide cómo buscar)\n"
             "Ejemplos:\n"
+            "• `/consulta cual es el ultimo memo registrado`\n"
             "• `/consulta cuantos memos faltan por registrar`\n"
             "• `/consulta cuantos oficios pendientes en OTIC`\n"
             "• `/consulta cuantos documentos registró OTIC este mes`\n"
@@ -505,25 +748,41 @@ async def consulta_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     pregunta = " ".join(args).lower()
 
+    # Intento principal: la IA decide la intención y los filtros (NVIDIA ->
+    # Ollama en el backend). Si no responde, se continúa con las reglas básicas.
+    try:
+        from bot.core.backend_client import planificar_consulta
+        plan = await planificar_consulta(pregunta)
+        if not plan.get("en_ambito"):
+            await update.message.reply_text(_mensaje_fuera_ambito(), parse_mode="Markdown")
+            return
+        await _ejecutar_plan(update, context, args, plan)
+        return
+    except Exception as e:
+        logger.warning(f"consulta_ia_no_disponible: {e}; se usan reglas basicas")
+        try:
+            await update.message.reply_text(
+                "⚙️ _IA no disponible; modo básico activado._", parse_mode="Markdown"
+            )
+        except Exception:
+            pass
+
     try:
         from bot.core.backend_client import consultar_documentos, TIPOS_VALIDOS, ESTADOS_VALIDOS
         import re
         import calendar
         from datetime import date
 
-        # Detectar tipo de documento
-        tipo = None
-        for t in TIPOS_VALIDOS:
-            if t.lower() in pregunta:
-                tipo = t
-                break
+        # Normalizar la pregunta (minúsculas y sin acentos) una sola vez.
+        pregunta_norm = _normalize_text(pregunta)
 
-        # Detectar estado
-        estado = None
-        for e in ESTADOS_VALIDOS:
-            if e.lower() in pregunta:
-                estado = e
-                break
+        # Detectar tipo de documento por palabra completa. Así "nota" no
+        # coincide dentro de "notaría" ni "acta" dentro de "contactar".
+        tipo = _detectar_por_alias(pregunta_norm, _TIPO_ALIASES)
+
+        # Detectar estado. En lenguaje natural "en trámite" no coincide con
+        # el código EN_TRAMITE, por eso se usan alias normalizados.
+        estado = _detectar_por_alias(pregunta_norm, _ESTADO_ALIASES)
 
         # Detectar intención de "último/última correlativo"
         last_correlativo_keywords = ["ultimo", "último", "ultima", "última"]
@@ -546,15 +805,8 @@ async def consulta_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     tipo = t
                     break
 
-        # Detectar subtipo "nota de entrega" / "entrega" para búsqueda en asunto
-        # Si preguntan "notas de entrega", "nota de entrega", "entregas" -> buscar NOTA con search="entrega"
-        search_subtipo = None
-        if tipo == "NOTA" and ("de entrega" in pregunta or "entregas" in pregunta or "entrega" in pregunta):
-            search_subtipo = "entrega"
-        elif "nota de entrega" in pregunta or "notas de entrega" in pregunta:
-            # Si no se detectó tipo NOTA pero preguntan por "nota de entrega"
-            tipo = "NOTA"
-            search_subtipo = "entrega"
+        # NOTA y "nota de entrega" son el mismo tipo de documento: no se
+        # aplica ninguna búsqueda adicional por la palabra "entrega".
 
         # Detectar intención de conteo (con normalización Unicode y word boundaries)
         import unicodedata
@@ -597,10 +849,7 @@ async def consulta_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         oficinas_siglas = [o["sigla"].lower() for o in oficinas if o.get("activa")]
 
         # Mapeo de nombres comunes/alias a siglas para consultas en lenguaje natural
-        import unicodedata
-        def _normalize(s: str) -> str:
-            """Normalizar: minúsculas + quitar acentos (NFD + remover marcas)"""
-            return "".join(c for c in unicodedata.normalize("NFD", s.lower()) if not unicodedata.combining(c))
+        _normalize = _normalize_text
         
         OFICINA_ALIASES = {}
         for o in oficinas:
@@ -637,19 +886,7 @@ async def consulta_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         es_consulta_documentos = any(kw in pregunta for kw in DOCUMENT_KEYWORDS)
 
         if not es_consulta_documentos:
-            await update.message.reply_text(
-                "🤖 **Solo consultas relacionadas con documentos**\n\n"
-                "Este bot está diseñado para consultar información sobre documentos, "
-                "memos, oficios, correlativos, estados, oficinas, etc.\n\n"
-                "**Ejemplos de lo que puedo hacer:**\n"
-                "• `/consulta cuantos memos para OGH`\n"
-                "• `/consulta cuantos oficios pendientes en OTIC`\n"
-                "• `/consulta cuantos documentos de JUR este mes`\n"
-                "• `/consulta cual es el ultimo correlativo de OTIC MEMO`\n"
-                "• `/consulta cuantos informes archivados`\n\n"
-                "Para otras consultas, por favor contacta al administrador.",
-                parse_mode="Markdown"
-            )
+            await update.message.reply_text(_mensaje_fuera_ambito(), parse_mode="Markdown")
             return
 
         # Detectar oficina (sigla o alias) en la pregunta
@@ -696,15 +933,13 @@ async def consulta_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if estado:
             filtros["estado"] = estado
         if oficina:
-            filtros["oficina_origen"] = oficina
+            filtros["oficina"] = oficina
         if oficina_destino:
             filtros["oficina_destino"] = oficina_destino
         if fecha_desde:
             filtros["fecha_desde"] = fecha_desde
         if fecha_hasta:
             filtros["fecha_hasta"] = fecha_hasta
-        if search_subtipo:
-            filtros["search"] = search_subtipo
 
         # Para último correlativo: ordenar por fecha descendente y límite 1
         if is_last_correlativo:
@@ -1467,7 +1702,7 @@ def get_validation_keyboard(doc_key: str):
 
 
 def is_authorized(chat_id, user_id, thread_id):
-    """Permitir el grupo configurado; restringir otros topics si se configura uno."""
+    """Solo permitir el grupo autorizado y el topic documental configurado."""
     settings = get_settings_instance()
 
     allowed_chats = {
@@ -1478,13 +1713,12 @@ def is_authorized(chat_id, user_id, thread_id):
     if allowed_chats and str(chat_id) not in allowed_chats:
         return False
 
-    # El chat principal (thread_id=None) también pertenece al grupo autorizado.
-    if thread_id is None:
-        return True
-
+    # Sin topic configurado se mantiene la compatibilidad con grupos normales.
     if not settings.TELEGRAM_DOCUMENT_TOPIC_ID:
         return True
 
+    # Con topic configurado, todo lo demás (chat principal/General con
+    # thread_id=None y cualquier otro topic) se ignora silenciosamente.
     try:
         return thread_id == int(settings.TELEGRAM_DOCUMENT_TOPIC_ID)
     except (ValueError, TypeError):

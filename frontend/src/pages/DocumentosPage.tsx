@@ -1,4 +1,4 @@
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query'
 import { api } from '../api'
 import { useState, useEffect } from 'react'
 import { format } from 'date-fns'
@@ -23,6 +23,13 @@ function formatDate(isoString: string | undefined): string {
   } catch {
     return isoString
   }
+}
+
+function getErrorMessage(error: any): string {
+  const detail = error?.response?.data?.detail
+  if (typeof detail === 'string') return detail
+  if (Array.isArray(detail)) return detail.map((d: any) => d.msg || JSON.stringify(d)).join(', ')
+  return error?.message || 'Error desconocido'
 }
 
 const ESTADO_COLORES: Record<string, string> = {
@@ -63,7 +70,7 @@ export function DocumentosPage() {
   const [exportando, setExportando] = useState(false)
   const [selectedDoc, setSelectedDoc] = useState<Documento | null>(null)
   const [editingDoc, setEditingDoc] = useState<Documento | null>(null)
-  const [formData, setFormData] = useState({
+  const [formData, setFormData] = useState<Partial<Documento>>({
     correlativo: '',
     tipo_doc_codigo: '',
     oficina_origen_sigla: '',
@@ -75,7 +82,7 @@ export function DocumentosPage() {
     remitente_id: '',
     destinatario_id: '',
     asunto: '',
-    folios: 0,
+    folios: undefined,
     observaciones: '',
     prioridad: 'NORMAL',
     estado: 'RECIBIDO',
@@ -88,6 +95,12 @@ export function DocumentosPage() {
     }, 300)
     return () => clearTimeout(timer)
   }, [search])
+
+  // Al cambiar cualquier filtro, volver a la primera página para no caer
+  // en una página vacía cuando el nuevo resultado tiene menos filas.
+  useEffect(() => {
+    setPage(0)
+  }, [debouncedSearch, estadoFiltro, tipoFiltro, oficinaOrigenFiltro, oficinaDestinoFiltro, fechaDesde, fechaHasta])
 
   // Fetch oficinas for select filters
   const { data: oficinas = [] } = useQuery({
@@ -109,6 +122,15 @@ export function DocumentosPage() {
     select: (data) => data.sort((a, b) => a.codigo.localeCompare(b.codigo))
   })
 
+  // Mantener el formulario con un tipo válido del catálogo (el <select>
+  // muestra la primera opción aunque el estado esté vacío).
+  useEffect(() => {
+    if (!formData.tipo_doc_codigo && tiposDocumento.length > 0) {
+      const codigo = tiposDocumento[0].codigo
+      setFormData(prev => ({ ...prev, tipo_doc_codigo: codigo }))
+    }
+  }, [tiposDocumento, formData.tipo_doc_codigo])
+
   const { data, isLoading, isFetching, error } = useQuery({
     queryKey: ['documentos', page, pageSize, debouncedSearch, estadoFiltro, tipoFiltro, oficinaOrigenFiltro, oficinaDestinoFiltro, fechaDesde, fechaHasta],
     queryFn: async () => {
@@ -117,7 +139,7 @@ export function DocumentosPage() {
       params.append('offset', (page * pageSize).toString())
       if (debouncedSearch) params.append('search', debouncedSearch)
       if (estadoFiltro) params.append('estado', estadoFiltro)
-      if (tipoFiltro) params.append('tipo_documento', tipoFiltro)
+      if (tipoFiltro) params.append('tipo_doc_codigo', tipoFiltro)
       
       // Filtros de oficina origen y destino (para todos los roles)
       if (oficinaOrigenFiltro) params.append('oficina_origen_sigla', oficinaOrigenFiltro)
@@ -132,8 +154,9 @@ export function DocumentosPage() {
         totalCount: parseInt(resp.headers?.['x-total-count'] || '0', 10)
       }
     },
-    // No usar placeholderData para evitar mostrar datos viejos al cambiar filtros
-    // En su lugar, usamos isFetching para mostrar skeleton loader
+    // Mantener los resultados anteriores mientras llegan los nuevos: así la
+    // tabla no desaparece (spinner de página) al escribir en la búsqueda.
+    placeholderData: keepPreviousData,
   })
 
   const deleteMutation = useMutation({
@@ -167,6 +190,7 @@ export function DocumentosPage() {
       console.error('error.response.status:', error.response?.status)
       console.error('error.config:', error.config)
       console.error('error.config.data:', error.config?.data)
+      alert(`No se pudo crear el documento: ${getErrorMessage(error)}`)
     },
   })
 
@@ -175,7 +199,7 @@ export function DocumentosPage() {
       console.log('updateMutation mutationFn called', doc)
       const { id, ...rest } = doc
       console.log('Sending to backend:', { id, rest })
-      const resp = await api.put(`/documentos/${id}`, rest)
+      const resp = await api.patch(`/documentos/${id}`, rest)
       console.log('updateMutation response', resp.data)
       return resp.data
     },
@@ -190,6 +214,7 @@ export function DocumentosPage() {
       console.error('error.response.status:', error.response?.status)
       console.error('error.config:', error.config)
       console.error('error.config.data:', error.config?.data)
+      alert(`No se pudo actualizar el documento: ${getErrorMessage(error)}`)
     }
   })
 
@@ -209,7 +234,7 @@ export function DocumentosPage() {
         params.append('offset', offset.toString())
         if (debouncedSearch) params.append('search', debouncedSearch)
         if (estadoFiltro) params.append('estado', estadoFiltro)
-        if (tipoFiltro) params.append('tipo_documento', tipoFiltro)
+        if (tipoFiltro) params.append('tipo_doc_codigo', tipoFiltro)
         
         // Filtros de oficina origen y destino (para todos los roles)
         if (oficinaOrigenFiltro) params.append('oficina_origen_sigla', oficinaOrigenFiltro)
@@ -247,7 +272,7 @@ export function DocumentosPage() {
       remitente_id: doc.remitente_id || '',
       destinatario_id: doc.destinatario_id || '',
       asunto: doc.asunto || '',
-      folios: doc.folios || 0,
+      folios: doc.folios ?? undefined,
       observaciones: doc.observaciones || '',
       prioridad: doc.prioridad || 'NORMAL',
       estado: doc.estado || 'RECIBIDO',
@@ -258,7 +283,7 @@ export function DocumentosPage() {
     setFormData({
       correlativo: '',
       tipo_doc_codigo: '',
-      oficina_origen_sigla: '',
+      oficina_origen_sigla: isAdmin ? '' : (userOficina || ''),
       oficina_destino_sigla: '',
       fecha_documento: '',
       fecha_recepcion: '',
@@ -267,7 +292,7 @@ export function DocumentosPage() {
       remitente_id: '',
       destinatario_id: '',
       asunto: '',
-      folios: 0,
+      folios: undefined,
       observaciones: '',
       prioridad: 'NORMAL',
       estado: 'RECIBIDO',
@@ -282,11 +307,17 @@ export function DocumentosPage() {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
-    console.log('handleSubmit called', { editingDoc, formData })
+    // El <select> muestra la primera opción aunque el estado siga vacío:
+    // enviamos siempre un código válido del catálogo.
+    const payload = {
+      ...formData,
+      tipo_doc_codigo: formData.tipo_doc_codigo || tiposDocumento[0]?.codigo || TIPOS_DOCUMENTO[0],
+    }
+    console.log('handleSubmit called', { editingDoc, payload })
     if (editingDoc) {
-      updateMutation.mutate({ ...formData, id: editingDoc.id })
+      updateMutation.mutate({ ...payload, id: editingDoc.id })
     } else {
-      createMutation.mutate(formData)
+      createMutation.mutate(payload)
     }
   }
 
@@ -367,6 +398,9 @@ export function DocumentosPage() {
                     className="input flex-1"
                     placeholder="Correlativo, asunto, remitente... (busca al escribir, ignora acentos)"
                   />
+                  {isFetching && (
+                    <Loader2 className="w-4 h-4 animate-spin text-muted self-center" aria-label="Buscando..." />
+                  )}
                   <button
                     type="button"
                     onClick={() => setDebouncedSearch(search)}
@@ -645,7 +679,9 @@ export function DocumentosPage() {
                     className="input"
                     required
                   >
-                    {TIPOS_DOCUMENTO.map(t => <option key={t} value={t}>{t}</option>)}
+                    {tiposDocumento.length > 0
+                      ? tiposDocumento.map(t => <option key={t.codigo} value={t.codigo}>{t.nombre || t.codigo}</option>)
+                      : TIPOS_DOCUMENTO.map(t => <option key={t} value={t}>{t}</option>)}
                   </select>
                 </div>
                 <div>
@@ -741,10 +777,10 @@ export function DocumentosPage() {
                                 <label className="label">Folios</label>
                                 <input
                                   type="number"
-                                  value={formData.folios}
-                                  onChange={(e) => setFormData({ ...formData, folios: parseInt(e.target.value) || 0 })}
+                                  value={formData.folios ?? ''}
+                                  onChange={(e) => setFormData({ ...formData, folios: e.target.value ? parseInt(e.target.value, 10) : undefined })}
                                   className="input"
-                                  min={0}
+                                  min={1}
                                 />
                               </div>
                 <div>

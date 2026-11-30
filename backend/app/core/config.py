@@ -35,7 +35,12 @@ class Settings(BaseSettings):
     VISION_PROVIDER: str = "nvidia"
     NVIDIA_API_KEY: str = ""
     NVIDIA_VISION_MODEL: str = "google/gemma-4-31b-it"
-    
+
+    # Planificador de /consulta (lenguaje natural -> filtros seguros)
+    CONSULTA_IA_MODEL: str = "poolside/laguna-xs-2.1"
+    CONSULTA_IA_MODEL_OLLAMA: str = "gemma4:cloud"
+    CONSULTA_IA_TIMEOUT: int = 20
+
     # Telegram
     TELEGRAM_BOT_TOKEN: str = ""
     TELEGRAM_ALLOWED_CHAT_IDS: str = ""

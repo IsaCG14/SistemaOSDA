@@ -32,7 +32,8 @@ Para la oficina de tecnología de información y comunicación (OTIC) de la inst
 ### ✅ Completado - Backend Services
 - `backend/app/services/vision_ocr.py` - Pipeline OCR con Ollama
 - `backend/app/services/graphify_client.py` - Cliente Graphify
-- `backend/app/main.py` - FastAPI principal
+- `backend/app/services/consulta_planner.py` - Planificador IA de `/consulta` (NVIDIA -> Ollama), con validación estricta de filtros
+- `backend/app/main.py` - FastAPI principal (`POST /api/consultas/planificar`)
 - `backend/Dockerfile` - Multi-stage (prod/dev/migrator)
 - `backend/requirements.txt` - Dependencias
 
@@ -45,7 +46,8 @@ Para la oficina de tecnología de información y comunicación (OTIC) de la inst
 - `bot/Dockerfile` - Multi-stage
 - `bot/requirements.txt` - Dependencias
 - `bot/main.py` - Entry point
-- `bot/handlers/telegram_handlers.py` - Handlers completos
+- `bot/handlers/telegram_handlers.py` - Handlers completos (`/consulta` ejecuta el plan de IA; fallback a reglas)
+- `bot/tests/test_consulta_ia.py` y `backend/tests/test_consulta_planner.py` - Pruebas del planner y del fallback
 
 ### ⏳ En Progreso - Descarga de Imágenes Docker
 | Imagen | Estado |

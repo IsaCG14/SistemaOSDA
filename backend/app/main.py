@@ -13,7 +13,7 @@ import uuid
 import base64
 import structlog
 import asyncio
-from fastapi import FastAPI, Request, HTTPException, Depends, Query
+from fastapi import FastAPI, Request, HTTPException, Depends, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
@@ -237,6 +237,14 @@ async def get_user_office(request: Request) -> Optional[str]:
 
 async def get_user_office_and_role(request: Request) -> tuple:
     """Obtiene (oficina_sigla, role) del usuario autenticado."""
+    # Clave de servicio del bot: acceso completo (rol ADMIN, sin oficina)
+    service_key = os.getenv("OSDA_BOT_SERVICE_KEY", "")
+    supplied_key = request.headers.get("x-osda-service-key", "")
+    if supplied_key:
+        if service_key and hmac.compare_digest(service_key, supplied_key):
+            return (None, "ADMIN")
+        raise HTTPException(status_code=401, detail="Credencial de servicio inválida")
+
     auth = request.headers.get("authorization") or request.headers.get("Authorization")
     if not auth or not auth.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Autenticación requerida")
@@ -519,14 +527,16 @@ async def get_metricas(
             ("select", "estado,fecha_documento,oficina_origen_sigla,tipo_doc_codigo,eliminado_en"),
         ]
 
-        # Filtrado automático por oficina del usuario (SECRETARIO)
+        # Filtrado automático por oficina del usuario (SECRETARIO): solo puede
+        # ver documentos donde su oficina es origen O destino.
         if user_office:
-            # Filtrar: origen = user_office OR destino = user_office
             params.append(("or", f"(oficina_origen_sigla.eq.{user_office},oficina_destino_sigla.eq.{user_office})"))
-        else:
-            # ADMIN: aplicar filtros manuales si se proporcionaron
-            if oficina_origen:
-                params.append(("oficina_origen_sigla", f"eq.{oficina_origen}"))
+
+        # Filtro manual de oficina de origen: se aplica ADEMAS de la
+        # visibilidad del SECRETARIO (antes solo se aplicaba a ADMIN y el
+        # selector del dashboard no cambiaba el total).
+        if oficina_origen:
+            params.append(("oficina_origen_sigla", f"eq.{oficina_origen}"))
 
         if tipo_documento:
             params.append(("tipo_doc_codigo", f"eq.{tipo_documento}"))
@@ -540,16 +550,6 @@ async def get_metricas(
 
         # EXCLUIR documentos eliminados (soft delete)
         params.append(("eliminado_en", "is.null"))
-
-        # Construir filtro de oficina base para reutilizar
-        oficina_filter = None
-        if user_office:
-            oficina_filter = ("or", f"(oficina_origen_sigla.eq.{user_office},oficina_destino_sigla.eq.{user_office})")
-        elif oficina_origen:
-            oficina_filter = ("oficina_origen_sigla", f"eq.{oficina_origen}")
-
-        if oficina_filter:
-            params.append(oficina_filter)
 
         # Obtener todos los documentos para calcular métricas
         result = await client.get("/rest/v1/documentos", params=params)
@@ -581,14 +581,29 @@ async def get_metricas(
             for k, v in sorted(por_oficina.items(), key=lambda x: x[1], reverse=True)
         ]
 
+        # Por tipo de documento (el bot /resumen y el dashboard lo consumen)
+        por_tipo = {}
+        for doc in docs:
+            tipo = doc.get("tipo_doc_codigo") or "SIN_TIPO"
+            por_tipo[tipo] = por_tipo.get(tipo, 0) + 1
+
+        por_tipo_list = [
+            {"tipo": k, "count": v}
+            for k, v in sorted(por_tipo.items(), key=lambda x: x[1], reverse=True)
+        ]
+
         # Este mes
         hoy = date.today()
         inicio_mes = date(hoy.year, hoy.month, 1).isoformat()
 
         params_mes = [("select", "id")]
 
-        if oficina_filter:
-            params_mes.append(oficina_filter)
+        # Misma combinacion que arriba: visibilidad del SECRETARIO (or) AND
+        # filtro manual de oficina de origen.
+        if user_office:
+            params_mes.append(("or", f"(oficina_origen_sigla.eq.{user_office},oficina_destino_sigla.eq.{user_office})"))
+        if oficina_origen:
+            params_mes.append(("oficina_origen_sigla", f"eq.{oficina_origen}"))
 
         if tipo_documento:
             params_mes.append(("tipo_doc_codigo", f"eq.{tipo_documento}"))
@@ -609,6 +624,7 @@ async def get_metricas(
             "este_mes": este_mes,
             "por_estado": por_estado_list,
             "por_oficina_origen": por_oficina_list,
+            "por_tipo": por_tipo_list,
             "oficinas_activas": oficinas_activas,
             "tendencia_total": 0,
             "tendencia_mes": 0,
@@ -638,9 +654,24 @@ async def create_documento(
             raise HTTPException(status_code=403, detail="Solo puedes crear documentos de tu oficina")
 
     try:
-        payload = data.model_dump()
+        payload = data.model_dump(exclude={"telegram_user_id"})
         payload["creado_por"] = user.id
-        payload["actualizado_por"] = user.id
+        # The DB has no server-side defaults for these columns (SQLAlchemy
+        # defaults are client-side only and PostgREST bypasses them)
+        now = datetime.utcnow().isoformat()
+        payload["id"] = str(uuid.uuid4())
+        payload["creado_en"] = now
+        payload["actualizado_en"] = now
+        # `anexos` is NOT NULL in the DB and has no server-side default
+        payload["anexos"] = data.anexos or []
+        # DB constraint ck_folios_positivo: folios IS NULL OR folios > 0
+        if payload.get("folios") is None or payload["folios"] <= 0:
+            payload["folios"] = None
+        # Empty strings from the form are not valid dates/FKs for PostgREST
+        for key in ("fecha_recepcion", "remitente_id", "destinatario_id",
+                    "remitente", "destinatario", "asunto", "observaciones"):
+            if payload.get(key) == "":
+                payload[key] = None
 
         result = await client.post("/rest/v1/documentos", json=payload, headers={"Prefer": "return=representation"})
         result.raise_for_status()
@@ -684,57 +715,120 @@ async def create_documento(
 @app.get("/api/documentos", response_model=list[DocumentoResponse])
 async def list_documentos(
     request: Request,
+    response: Response,
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     search: Optional[str] = None,
     estado: Optional[str] = None,
     tipo_doc_codigo: Optional[str] = None,
+    tipo_documento: Optional[str] = None,
     oficina_origen_sigla: Optional[str] = None,
     oficina_destino_sigla: Optional[str] = None,
+    oficina_origen: Optional[str] = None,
+    oficina_destino: Optional[str] = None,
+    oficina: Optional[str] = None,
     fecha_desde: Optional[str] = None,
     fecha_hasta: Optional[str] = None,
+    numero_correlativo: Optional[str] = None,
     order_by: str = "fecha_documento",
     order_dir: str = "desc",
     user_info: tuple = Depends(get_user_office_and_role),
     client: httpx.AsyncClient = Depends(get_supabase_client),
 ):
-    """Listar documentos con filtros y paginación."""
+    """Listar documentos con filtros y paginación.
+
+    Acepta `tipo_doc_codigo` (columna real) y `tipo_documento` (nombre usado
+    por el frontend y otros clientes) para que ambos filtren igual.
+    """
     user_office, user_role = user_info
+    tipo = tipo_doc_codigo or tipo_documento
+    origen = oficina_origen_sigla or oficina_origen
+    destino = oficina_destino_sigla or oficina_destino
 
-    params = {
-        "limit": limit,
-        "offset": offset,
-        "order": f"{order_by}.{order_dir}",
-    }
+    # PostgREST admite claves repetidas (fecha_documento.gte y .lte), por eso
+    # se construye una lista de tuplas y no un dict.
+    params: list[tuple[str, str]] = [
+        ("limit", str(limit)),
+        ("offset", str(offset)),
+        ("order", f"{order_by}.{order_dir}"),
+    ]
 
-    # Filtrado por oficina
+    # Filtros que deben combinarse con AND (oficina + búsqueda). Antes la
+    # búsqueda sobrescribía el filtro de oficina y un SECRETARIO podía ver
+    # documentos de otras oficinas.
+    boolean_filters: list[str] = []
+
     if user_role == "SECRETARIO" and user_office:
-        params["or"] = f"(oficina_origen_sigla.eq.{user_office},oficina_destino_sigla.eq.{user_office})"
+        boolean_filters.append(
+            f"or(oficina_origen_sigla.eq.{user_office},oficina_destino_sigla.eq.{user_office})"
+        )
     else:
         # ADMIN: filtros manuales
-        if oficina_origen_sigla:
-            params["oficina_origen_sigla"] = f"eq.{oficina_origen_sigla}"
-        if oficina_destino_sigla:
-            params["oficina_destino_sigla"] = f"eq.{oficina_destino_sigla}"
+        if origen:
+            boolean_filters.append(f"oficina_origen_sigla.eq.{origen}")
+        if destino:
+            boolean_filters.append(f"oficina_destino_sigla.eq.{destino}")
 
     if search:
-        params["or"] = f"(correlativo.ilike.*{search}*,asunto.ilike.*{search}*,remitente.ilike.*{search}*,destinatario.ilike.*{search}*)"
+        # Evitar que comas/paréntesis del texto rompan la expresión de PostgREST.
+        safe_search = search.replace(",", " ").replace("(", " ").replace(")", " ").strip()
+        if safe_search:
+            boolean_filters.append(
+                "or("
+                f"correlativo.ilike.*{safe_search}*,"
+                f"asunto.ilike.*{safe_search}*,"
+                f"remitente.ilike.*{safe_search}*,"
+                f"destinatario.ilike.*{safe_search}*"
+                ")"
+            )
+
+    if boolean_filters:
+        params.append(("and", "(" + ",".join(boolean_filters) + ")"))
+
+    if oficina:
+        # "de/en OTIC" en lenguaje natural: origen OR destino, igual que la
+        # web cuando un SECRETARIO consulta su oficina.
+        params.append((
+            "or",
+            f"(oficina_origen_sigla.eq.{oficina},oficina_destino_sigla.eq.{oficina})",
+        ))
+
     if estado:
-        params["estado"] = f"eq.{estado}"
-    if tipo_doc_codigo:
-        params["tipo_doc_codigo"] = f"eq.{tipo_doc_codigo}"
+        params.append(("estado", f"eq.{estado}"))
+    if tipo:
+        params.append(("tipo_doc_codigo", f"eq.{tipo}"))
     if fecha_desde:
-        params["fecha_documento"] = f"gte.{fecha_desde}"
+        params.append(("fecha_documento", f"gte.{fecha_desde}"))
     if fecha_hasta:
-        # PostgREST no soporta múltiples valores para mismo key, usar dos queries o lte
-        params["fecha_documento"] = f"lte.{fecha_hasta}"
+        params.append(("fecha_documento", f"lte.{fecha_hasta}"))
+
+    # Numero final del correlativo (OTIC-2026-031 -> 031). Se sanea a digitos
+    # y se ancla con '-' para no confundir el numero con el asunto/remitente.
+    if numero_correlativo:
+        digitos = re.sub(r"\D", "", numero_correlativo)
+        if digitos:
+            numero = digitos.zfill(3) if len(digitos) <= 3 else digitos[:6]
+            params.append(("correlativo", f"ilike.*-{numero}"))
 
     # Excluir eliminados
-    params["eliminado_en"] = "is.null"
+    params.append(("eliminado_en", "is.null"))
 
     try:
-        result = await client.get("/rest/v1/documentos", params=params)
+        # count=exact hace que PostgREST devuelva el total en Content-Range
+        result = await client.get(
+            "/rest/v1/documentos",
+            params=params,
+            headers={"Prefer": "count=exact"},
+        )
         result.raise_for_status()
+
+        # Content-Range: "0-49/123" o "*/0" -> total = 123 / 0
+        content_range = result.headers.get("content-range", "")
+        if "/" in content_range:
+            total = content_range.rsplit("/", 1)[1].strip()
+            if total.isdigit():
+                response.headers["X-Total-Count"] = total
+
         return [DocumentoResponse(**doc) for doc in result.json()]
     except httpx.HTTPStatusError as e:
         logger.error("list_documentos_failed", error=str(e), response=e.response.text)
@@ -802,8 +896,16 @@ async def update_documento(
                 raise HTTPException(status_code=403, detail="Sin acceso a este documento")
 
         # Actualizar
-        payload = data.model_dump()
-        payload["actualizado_por"] = user_office  # o user.id si se pasa
+        payload = data.model_dump(exclude={"telegram_user_id"})
+        # Do not overwrite existing anexos when the client does not send them
+        if payload.get("anexos") is None:
+            payload.pop("anexos", None)
+        if payload.get("folios") is not None and payload["folios"] <= 0:
+            payload["folios"] = None
+        for key in ("fecha_recepcion", "remitente_id", "destinatario_id",
+                    "remitente", "destinatario", "asunto", "observaciones"):
+            if payload.get(key) == "":
+                payload[key] = None
         payload["actualizado_en"] = datetime.utcnow().isoformat()
 
         result = await client.patch(f"/rest/v1/documentos?id=eq.{doc_id}", json=payload, headers={"Prefer": "return=representation"})
@@ -916,6 +1018,44 @@ async def get_pendientes(
     except Exception as e:
         logger.error("get_pendientes_failed", error=str(e))
         raise HTTPException(status_code=500, detail=str(e))
+
+
+class ConsultaPlanRequest(BaseModel):
+    pregunta: str
+
+
+@app.post("/api/consultas/planificar")
+async def planificar_consulta_endpoint(
+    payload: ConsultaPlanRequest,
+    _user: AuthenticatedUser = Depends(get_current_user),
+    client: httpx.AsyncClient = Depends(get_supabase_client),
+):
+    """Convierte una pregunta en un plan de búsqueda validado (NVIDIA -> Ollama).
+
+    La IA solo elige intención y filtros; nunca genera SQL. Devuelve 503 si
+    ningún proveedor responde para que el bot pueda caer a modo básico.
+    """
+    from app.services.consulta_planner import PlannerError, planificar_consulta
+
+    try:
+        resultado = await client.get(
+            "/rest/v1/oficinas",
+            params={"activa": "eq.true", "order": "sigla.asc"},
+        )
+        resultado.raise_for_status()
+        oficinas = resultado.json()
+    except Exception as e:
+        logger.error("planificar_oficinas_failed", error=str(e))
+        raise HTTPException(status_code=503, detail="No se pudo cargar el catálogo de oficinas")
+
+    try:
+        return await planificar_consulta(payload.pregunta, oficinas)
+    except PlannerError as e:
+        logger.warning("planificar_consulta_fallo", error=str(e))
+        raise HTTPException(status_code=503, detail="Planificador de IA no disponible")
+    except Exception as e:
+        logger.error("planificar_consulta_error", error=str(e))
+        raise HTTPException(status_code=503, detail="No se pudo planificar la consulta")
 
 
 @app.get("/api/consultas/por-oficina")

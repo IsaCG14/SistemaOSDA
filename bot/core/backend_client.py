@@ -38,8 +38,10 @@ async def consultar_documentos(
     estado: Optional[str] = None,
     oficina_origen: Optional[str] = None,
     oficina_destino: Optional[str] = None,
+    oficina: Optional[str] = None,
     fecha_desde: Optional[str] = None,
     fecha_hasta: Optional[str] = None,
+    numero_correlativo: Optional[str] = None,
     limit: int = 10,
     offset: int = 0,
     order: Optional[str] = None,
@@ -49,23 +51,39 @@ async def consultar_documentos(
     
     Si return_count=True, devuelve una tupla (documentos, total_count).
     """
-    params: Dict[str, Any] = {"limit": limit, "offset": offset}
+    # El backend espera order_by/order_dir (no "order"). Mantener el parametro
+    # publico "order" por compatibilidad con llamadas existentes del bot.
+    order_by, order_dir = "fecha_documento", "desc"
     if order:
-        params["order"] = order
+        partes = order.rsplit(".", 1)
+        if (
+            len(partes) == 2
+            and partes[0] in ("fecha_documento", "correlativo", "fecha_recepcion", "creado_en")
+            and partes[1].lower() in ("asc", "desc")
+        ):
+            order_by, order_dir = partes[0], partes[1].lower()
+    params: Dict[str, Any] = {
+        "limit": limit, "offset": offset,
+        "order_by": order_by, "order_dir": order_dir,
+    }
     if search:
         params["search"] = search
     if tipo_documento:
-        params["tipo_documento"] = tipo_documento
+        params["tipo_doc_codigo"] = tipo_documento
     if estado:
         params["estado"] = estado
     if oficina_origen:
         params["oficina_origen_sigla"] = oficina_origen
     if oficina_destino:
         params["oficina_destino_sigla"] = oficina_destino
+    if oficina:
+        params["oficina"] = oficina
     if fecha_desde:
         params["fecha_desde"] = fecha_desde
     if fecha_hasta:
         params["fecha_hasta"] = fecha_hasta
+    if numero_correlativo:
+        params["numero_correlativo"] = numero_correlativo
     try:
         async with httpx.AsyncClient(timeout=15, trust_env=False) as client:
             resp = await client.get(BASE_URL, params=params, headers=backend_headers())
@@ -78,6 +96,24 @@ async def consultar_documentos(
     except Exception as e:
         logger.error(f"consultar_documentos_failed: {e}")
         raise
+
+
+async def planificar_consulta(pregunta: str) -> Dict[str, Any]:
+    """Pedir al backend un plan validado para una consulta en lenguaje natural.
+
+    El backend usa NVIDIA y, si falla, Ollama. Si ninguno responde devuelve
+    503 y el llamador decide si cae a las reglas basicas.
+    """
+    base_url = os.getenv("BACKEND_URL", "http://osda-backend:8000").rstrip("/")
+    url = f"{base_url}/api/consultas/planificar"
+    async with httpx.AsyncClient(timeout=50, trust_env=False) as client:
+        resp = await client.post(
+            url,
+            json={"pregunta": pregunta},
+            headers=backend_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
 
 
 def parsear_fecha(texto: str) -> Optional[Tuple[str, str]]:
@@ -176,11 +212,22 @@ async def detectar_huecos_correlativo(
         - huecos: lista de números faltantes
         - correlativos_registrados: lista de correlativos encontrados
     """
-    docs = await consultar_documentos(
-        tipo_documento=tipo_documento,
-        oficina_origen=oficina_sigla,
-        limit=1000
-    )
+    docs: List[Dict[str, Any]] = []
+    offset = 0
+    page_size = 200  # el backend limita 'limit' a 200
+    while True:
+        page = await consultar_documentos(
+            tipo_documento=tipo_documento,
+            oficina_origen=oficina_sigla,
+            limit=page_size,
+            offset=offset,
+        )
+        if isinstance(page, tuple):
+            page = page[0]
+        docs.extend(page)
+        if len(page) < page_size:
+            break
+        offset += page_size
     
     # Handle both old and new return types
     if isinstance(docs, tuple):

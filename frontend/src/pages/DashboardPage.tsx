@@ -10,6 +10,7 @@ import {
   Loader2
 } from 'lucide-react'
 import { useState, useEffect } from 'react'
+import { useAuth } from '../hooks/useAuth'
 import { Documento } from '../types'
 import { exportarDocumentosExcel } from '../utils/exportExcel'
 
@@ -43,11 +44,20 @@ interface TipoDocumento {
 }
 
 export function DashboardPage() {
+  const { user } = useAuth()
+  const isAdmin = user?.role === 'ADMIN'
+  const userOficina = user?.oficina_sigla || ''
   const [fechaDesde, setFechaDesde] = useState('')
   const [fechaHasta, setFechaHasta] = useState('')
   const [oficinaFiltro, setOficinaFiltro] = useState('')
   const [tipoFiltro, setTipoFiltro] = useState('')
   const [exportando, setExportando] = useState(false)
+
+  // Un SECRETARIO solo tiene visibilidad de su oficina: el filtro de origen
+  // debe limitarse a su propia oficina (el backend ya aplica visibilidad).
+  useEffect(() => {
+    setOficinaFiltro(isAdmin ? '' : userOficina)
+  }, [isAdmin, userOficina])
 
   // Exportar a Excel los documentos que matchean los filtros del Dashboard
   const handleExportar = async () => {
@@ -57,8 +67,8 @@ export function DashboardPage() {
         const params = new URLSearchParams()
         if (fechaDesde) params.append('fecha_desde', fechaDesde)
         if (fechaHasta) params.append('fecha_hasta', fechaHasta)
-        if (oficinaFiltro) params.append('oficina_origen', oficinaFiltro)
-        if (tipoFiltro) params.append('tipo_documento', tipoFiltro)
+        if (oficinaFiltro) params.append('oficina_origen_sigla', oficinaFiltro)
+        if (tipoFiltro) params.append('tipo_doc_codigo', tipoFiltro)
         params.append('limit', limit.toString())
         params.append('offset', offset.toString())
         const resp = await api.get(`/documentos?${params}`)
@@ -73,14 +83,17 @@ export function DashboardPage() {
     }
   }
 
-  // Fetch oficinas for select
+  // Fetch oficinas for select (un SECRETARIO solo ve su propia oficina)
   const { data: oficinas = [] } = useQuery({
-    queryKey: ['oficinas-select'],
+    queryKey: ['oficinas-select', isAdmin, userOficina],
     queryFn: async () => {
       const resp = await api.get('/oficinas')
       return resp.data as Oficina[]
     },
-    select: (data) => data.filter(o => o.activa).sort((a, b) => a.sigla.localeCompare(b.sigla))
+    select: (data) => data
+      .filter(o => o.activa)
+      .filter(o => isAdmin || o.sigla === userOficina)
+      .sort((a, b) => a.sigla.localeCompare(b.sigla)),
   })
 
   // Fetch tipos de documento for select
@@ -112,8 +125,8 @@ export function DashboardPage() {
       const params = new URLSearchParams()
       if (fechaDesde) params.append('fecha_desde', fechaDesde)
       if (fechaHasta) params.append('fecha_hasta', fechaHasta)
-      if (oficinaFiltro) params.append('oficina_origen', oficinaFiltro)
-      if (tipoFiltro) params.append('tipo_documento', tipoFiltro)
+      if (oficinaFiltro) params.append('oficina_origen_sigla', oficinaFiltro)
+      if (tipoFiltro) params.append('tipo_doc_codigo', tipoFiltro)
       params.append('limit', '10')
       params.append('offset', '0')
       const resp = await api.get(`/documentos?${params}`)
