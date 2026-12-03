@@ -50,6 +50,7 @@ export function DashboardPage() {
   const [fechaDesde, setFechaDesde] = useState('')
   const [fechaHasta, setFechaHasta] = useState('')
   const [oficinaFiltro, setOficinaFiltro] = useState('')
+  const [oficinaDestinoFiltro, setOficinaDestinoFiltro] = useState('')
   const [tipoFiltro, setTipoFiltro] = useState('')
   const [exportando, setExportando] = useState(false)
 
@@ -68,6 +69,7 @@ export function DashboardPage() {
         if (fechaDesde) params.append('fecha_desde', fechaDesde)
         if (fechaHasta) params.append('fecha_hasta', fechaHasta)
         if (oficinaFiltro) params.append('oficina_origen_sigla', oficinaFiltro)
+        if (oficinaDestinoFiltro) params.append('oficina_destino_sigla', oficinaDestinoFiltro)
         if (tipoFiltro) params.append('tipo_doc_codigo', tipoFiltro)
         params.append('limit', limit.toString())
         params.append('offset', offset.toString())
@@ -83,16 +85,15 @@ export function DashboardPage() {
     }
   }
 
-  // Fetch oficinas for select (un SECRETARIO solo ve su propia oficina)
+  // Catálogo completo para el selector de destino; el de origen se filtra al render.
   const { data: oficinas = [] } = useQuery({
-    queryKey: ['oficinas-select', isAdmin, userOficina],
+    queryKey: ['oficinas-select'],
     queryFn: async () => {
       const resp = await api.get('/oficinas')
       return resp.data as Oficina[]
     },
     select: (data) => data
       .filter(o => o.activa)
-      .filter(o => isAdmin || o.sigla === userOficina)
       .sort((a, b) => a.sigla.localeCompare(b.sigla)),
   })
 
@@ -107,12 +108,13 @@ export function DashboardPage() {
   })
 
   const { data: metricas, isLoading: loadingMetricas } = useQuery({
-    queryKey: ['metricas', fechaDesde, fechaHasta, oficinaFiltro, tipoFiltro],
+    queryKey: ['metricas', fechaDesde, fechaHasta, oficinaFiltro, oficinaDestinoFiltro, tipoFiltro],
     queryFn: async () => {
       const params = new URLSearchParams()
       if (fechaDesde) params.append('fecha_desde', fechaDesde)
       if (fechaHasta) params.append('fecha_hasta', fechaHasta)
       if (oficinaFiltro) params.append('oficina_origen', oficinaFiltro)
+      if (oficinaDestinoFiltro) params.append('oficina_destino', oficinaDestinoFiltro)
       if (tipoFiltro) params.append('tipo_documento', tipoFiltro)
       const resp = await api.get(`/documentos/metricas?${params}`)
       return resp.data
@@ -120,12 +122,13 @@ export function DashboardPage() {
   })
 
   const { data: documentosRecientes, isLoading: loadingDocs } = useQuery({
-    queryKey: ['documentos-recientes', fechaDesde, fechaHasta, oficinaFiltro, tipoFiltro],
+    queryKey: ['documentos-recientes', fechaDesde, fechaHasta, oficinaFiltro, oficinaDestinoFiltro, tipoFiltro],
     queryFn: async () => {
       const params = new URLSearchParams()
       if (fechaDesde) params.append('fecha_desde', fechaDesde)
       if (fechaHasta) params.append('fecha_hasta', fechaHasta)
       if (oficinaFiltro) params.append('oficina_origen_sigla', oficinaFiltro)
+      if (oficinaDestinoFiltro) params.append('oficina_destino_sigla', oficinaDestinoFiltro)
       if (tipoFiltro) params.append('tipo_doc_codigo', tipoFiltro)
       params.append('limit', '10')
       params.append('offset', '0')
@@ -196,6 +199,21 @@ export function DashboardPage() {
             <select
               value={oficinaFiltro}
               onChange={(e) => setOficinaFiltro(e.target.value)}
+              className="input"
+              disabled={!isAdmin}
+            >
+              <option value="">Todas las oficinas</option>
+              {(isAdmin ? oficinas : oficinas.filter(o => o.sigla === userOficina)).map(o => (
+                <option key={o.sigla} value={o.sigla}>{o.sigla} - {o.nombre}</option>
+              ))}
+            </select>
+            {!isAdmin && <p className="text-xs text-muted mt-1">Tu oficina: {userOficina}</p>}
+          </div>
+          <div className="flex-1">
+            <label className="label">Oficina destino</label>
+            <select
+              value={oficinaDestinoFiltro}
+              onChange={(e) => setOficinaDestinoFiltro(e.target.value)}
               className="input"
             >
               <option value="">Todas las oficinas</option>

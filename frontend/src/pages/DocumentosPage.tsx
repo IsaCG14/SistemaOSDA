@@ -160,8 +160,8 @@ export function DocumentosPage() {
   })
 
   const deleteMutation = useMutation({
-    mutationFn: async (id: string) => {
-      await api.delete(`/documentos/${id}`)
+    mutationFn: async ({ id, permanent }: { id: string; permanent: boolean }) => {
+      await api.delete(`/documentos/${id}`, { params: permanent ? { permanent: true } : undefined })
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['documentos'] })
@@ -219,9 +219,12 @@ export function DocumentosPage() {
   })
 
   const handleDelete = async (id: string) => {
-    if (confirm('¿Eliminar este documento? Dejará de aparecer en el panel y en Telegram.')) {
-      await deleteMutation.mutateAsync(id)
-    }
+    if (!confirm('¿Eliminar este documento? Dejará de aparecer en el panel y en Telegram.')) return
+    const permanent = confirm(
+      '¿Eliminar PERMANENTEMENTE? Esta acción no se puede deshacer.\n\n' +
+      'Aceptar = borrado permanente | Cancelar = solo ocultar (borrado normal).'
+    )
+    await deleteMutation.mutateAsync({ id, permanent })
   }
 
   // Exportar a Excel TODOS los documentos que matchean los filtros activos
@@ -263,7 +266,9 @@ export function DocumentosPage() {
     setFormData({
       correlativo: doc.correlativo,
       tipo_doc_codigo: doc.tipo_doc_codigo || doc.tipo_documento,
-      oficina_origen_sigla: doc.oficina_origen_sigla || doc.oficina_origen,
+      oficina_origen_sigla: isAdmin
+        ? (doc.oficina_origen_sigla || doc.oficina_origen)
+        : (userOficina || doc.oficina_origen_sigla || doc.oficina_origen),
       oficina_destino_sigla: doc.oficina_destino_sigla || doc.oficina_destino,
       fecha_documento: doc.fecha_documento || '',
       fecha_recepcion: doc.fecha_recepcion || '',
@@ -441,15 +446,17 @@ export function DocumentosPage() {
               <div>
                 <label className="label">Oficina Origen</label>
                 <select
-                  value={oficinaOrigenFiltro}
+                  value={isAdmin ? oficinaOrigenFiltro : userOficina}
                   onChange={(e) => setOficinaOrigenFiltro(e.target.value)}
                   className="input"
+                  disabled={!isAdmin}
                 >
-                  <option value="">Todas</option>
-                  {oficinas.map(o => (
+                  {isAdmin && <option value="">Todas</option>}
+                  {(isAdmin ? oficinas : oficinas.filter(o => o.sigla === userOficina)).map(o => (
                     <option key={o.sigla} value={o.sigla}>{o.sigla} - {o.nombre}</option>
                   ))}
                 </select>
+                {!isAdmin && <p className="text-xs text-muted mt-1">Tu oficina: {userOficina}</p>}
               </div>
               <div>
                 <label className="label">Oficina Destino</label>
@@ -687,39 +694,49 @@ export function DocumentosPage() {
                 <div>
                   <label className="label">Oficina Origen</label>
                   {isAdmin ? (
-                    <input
-                      type="text"
+                    <select
                       value={formData.oficina_origen_sigla}
                       onChange={(e) => setFormData({ ...formData, oficina_origen_sigla: e.target.value })}
                       className="input"
-                      placeholder="OTIC"
                       required
-                    />
+                    >
+                      <option value="">Seleccione...</option>
+                      {oficinas.map(o => (
+                        <option key={o.sigla} value={o.sigla}>{o.sigla} - {o.nombre}</option>
+                      ))}
+                      {formData.oficina_origen_sigla && !oficinas.some(o => o.sigla === formData.oficina_origen_sigla) && (
+                        <option value={formData.oficina_origen_sigla}>{formData.oficina_origen_sigla} (inactiva)</option>
+                      )}
+                    </select>
                   ) : (
                     <>
-                      <input
-                        type="text"
-                        value={userOficina || formData.oficina_origen_sigla}
-                        onChange={(e) => setFormData({ ...formData, oficina_origen_sigla: e.target.value })}
-                        className="input"
-                        placeholder="OTIC"
-                        required
-                        readOnly
-                      />
+                      <select value={userOficina} disabled className="input">
+                        <option value={userOficina}>
+                          {userOficina}{oficinas.find(o => o.sigla === userOficina)?.nombre
+                            ? ` - ${oficinas.find(o => o.sigla === userOficina).nombre}`
+                            : ''}
+                        </option>
+                      </select>
                       <p className="text-xs text-muted mt-1">Tu oficina: {userOficina}</p>
                     </>
                   )}
                 </div>
                 <div>
                   <label className="label">Oficina Destino</label>
-                  <input
-                    type="text"
+                  <select
                     value={formData.oficina_destino_sigla}
                     onChange={(e) => setFormData({ ...formData, oficina_destino_sigla: e.target.value })}
                     className="input"
-                    placeholder="OGA"
                     required
-                  />
+                  >
+                    <option value="">Seleccione...</option>
+                    {oficinas.map(o => (
+                      <option key={o.sigla} value={o.sigla}>{o.sigla} - {o.nombre}</option>
+                    ))}
+                    {formData.oficina_destino_sigla && !oficinas.some(o => o.sigla === formData.oficina_destino_sigla) && (
+                      <option value={formData.oficina_destino_sigla}>{formData.oficina_destino_sigla} (inactiva)</option>
+                    )}
+                  </select>
                 </div>
                 <div>
                   <label className="label">Fecha Documento</label>

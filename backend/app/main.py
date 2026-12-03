@@ -197,6 +197,53 @@ async def get_supabase_client() -> httpx.AsyncClient:
     return supabase_http_client
 
 
+def _header(request: Request, name: str) -> str:
+    """Lee un header de forma case-insensitive (dict plano o Headers de Starlette)."""
+    headers = request.headers
+    valor = headers.get(name)
+    if valor:
+        return valor
+    objetivo = name.lower()
+    try:
+        for clave, valor in headers.items():
+            if clave.lower() == objetivo:
+                return valor or ""
+    except Exception:
+        pass
+    return ""
+
+
+def _role_from_db(email: str) -> Optional[str]:
+    """Rol de la persona desde la BD (fuente de verdad), no desde el JWT.
+
+    El JWT (user_metadata.role) lo puede escribir el propio usuario, por lo que
+    confiar en él permitiria escalada de privilegios. El rol vive en
+    auth.users.raw_user_meta_data y lo administra la aplicacion.
+    """
+    conn = None
+    try:
+        conn = psycopg.connect(
+            host="supabase-db", dbname="postgres", user="postgres",
+            password=SUPABASE_DB_PASSWORD, port=5432, connect_timeout=5,
+        )
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT raw_user_meta_data->>'role' FROM auth.users WHERE lower(email) = lower(%s)",
+                (email,),
+            )
+            row = cursor.fetchone()
+            return row[0] if row else None
+    except psycopg.Error as error:
+        logger.error("auth_role_lookup_failed", error=str(error))
+        raise HTTPException(status_code=503, detail="No se pudo validar el rol")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 async def get_graphify_client() -> httpx.AsyncClient:
     if graphify_client is None:
         raise HTTPException(status_code=503, detail="Graphify no disponible")
@@ -239,13 +286,13 @@ async def get_user_office_and_role(request: Request) -> tuple:
     """Obtiene (oficina_sigla, role) del usuario autenticado."""
     # Clave de servicio del bot: acceso completo (rol ADMIN, sin oficina)
     service_key = os.getenv("OSDA_BOT_SERVICE_KEY", "")
-    supplied_key = request.headers.get("x-osda-service-key", "")
+    supplied_key = _header(request, "x-osda-service-key")
     if supplied_key:
         if service_key and hmac.compare_digest(service_key, supplied_key):
             return (None, "ADMIN")
         raise HTTPException(status_code=401, detail="Credencial de servicio inválida")
 
-    auth = request.headers.get("authorization") or request.headers.get("Authorization")
+    auth = _header(request, "authorization")
     if not auth or not auth.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Autenticación requerida")
 
@@ -278,28 +325,8 @@ async def get_user_office_and_role(request: Request) -> tuple:
     if not persona.get("activa", False):
         raise HTTPException(status_code=403, detail="Usuario inactivo")
 
-    # El rol se obtiene de user_metadata del JWT verificado
-    role = payload.get("user_metadata", {}).get("role")
-    if not role:
-        role = payload.get("role")
-    if not role:
-        # Fallback: consultar BD si no viene en token (tokens viejos)
-        try:
-            with psycopg.connect(
-                host="supabase-db", dbname="postgres", user="postgres",
-                password=SUPABASE_DB_PASSWORD, port=5432, connect_timeout=5,
-            ) as conn:
-                with conn.cursor() as cursor:
-                    cursor.execute(
-                        "SELECT raw_user_meta_data->>'role' FROM auth.users WHERE lower(email) = lower(%s)",
-                        (email,),
-                    )
-                    row = cursor.fetchone()
-                    role = row[0] if row else None
-        except psycopg.Error as error:
-            logger.error("auth_role_lookup_failed", error=str(error))
-            raise HTTPException(status_code=503, detail="No se pudo validar el rol")
-
+    # El rol se obtiene SIEMPRE de la BD, nunca del token (evita escalada).
+    role = _role_from_db(email)
     if role not in ("ADMIN", "SECRETARIO"):
         raise HTTPException(status_code=403, detail="Rol no autorizado")
 
@@ -310,17 +337,17 @@ async def get_current_user(request: Request) -> AuthenticatedUser:
     """Autenticar JWT de GoTrue o la clave exclusiva del bot."""
     # Verificar clave de servicio del bot
     service_key = os.getenv("OSDA_BOT_SERVICE_KEY", "")
-    supplied_key = request.headers.get("x-osda-service-key", "")
+    supplied_key = _header(request, "x-osda-service-key")
     if service_key and supplied_key:
         if hmac.compare_digest(service_key, supplied_key):
             return AuthenticatedUser(role="BOT", is_service=True)
         raise HTTPException(status_code=401, detail="Credencial de servicio inválida")
 
     # La anon key identifica a Supabase, no autoriza operaciones de OSDA
-    if request.headers.get("apikey") == os.getenv("SUPABASE_ANON_KEY", ""):
+    if _header(request, "apikey") == os.getenv("SUPABASE_ANON_KEY", ""):
         raise HTTPException(status_code=401, detail="La anon key no autoriza esta API")
 
-    auth = request.headers.get("authorization") or request.headers.get("Authorization")
+    auth = _header(request, "authorization")
     if not auth or not auth.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Autenticación requerida")
 
@@ -353,28 +380,8 @@ async def get_current_user(request: Request) -> AuthenticatedUser:
     if not persona.get("activa", False):
         raise HTTPException(status_code=403, detail="Usuario inactivo")
 
-    # El rol se obtiene de user_metadata del JWT verificado
-    role = payload.get("user_metadata", {}).get("role")
-    if not role:
-        role = payload.get("role")
-    if not role:
-        # Fallback: consultar BD si no viene en token (tokens viejos)
-        try:
-            with psycopg.connect(
-                host="supabase-db", dbname="postgres", user="postgres",
-                password=SUPABASE_DB_PASSWORD, port=5432, connect_timeout=5,
-            ) as conn:
-                with conn.cursor() as cursor:
-                    cursor.execute(
-                        "SELECT raw_user_meta_data->>'role' FROM auth.users WHERE lower(email) = lower(%s)",
-                        (email,),
-                    )
-                    row = cursor.fetchone()
-                    role = row[0] if row else None
-        except psycopg.Error as error:
-            logger.error("auth_role_lookup_failed", error=str(error))
-            raise HTTPException(status_code=503, detail="No se pudo validar el rol")
-
+    # El rol se obtiene SIEMPRE de la BD, nunca del token (evita escalada).
+    role = _role_from_db(email)
     if role not in ("ADMIN", "SECRETARIO"):
         raise HTTPException(status_code=403, detail="Rol no autorizado")
 
@@ -386,40 +393,17 @@ async def get_current_user(request: Request) -> AuthenticatedUser:
     )
 
 
+async def require_admin(request: Request) -> str:
+    """Dependencia: exige rol ADMIN (el rol viene de la BD, no del token)."""
+    user = await get_current_user(request)
+    if user.role != "ADMIN":
+        raise HTTPException(status_code=403, detail="Solo un ADMIN puede acceder")
+    return user.role
+
+
 async def _verify_admin_role(request: Request) -> str:
-    """Verifica que el usuario sea ADMIN usando el rol del JWT."""
-    from app.core.config import settings
-
-    auth = request.headers.get("authorization") or request.headers.get("Authorization")
-    if not auth or not auth.lower().startswith("bearer "):
-        raise HTTPException(status_code=401, detail="No autorizado")
-
-    token = auth.split(" ", 1)[1].strip()
-    try:
-        if not settings.SUPABASE_JWT_SECRET:
-            raise HTTPException(status_code=503, detail="Validación JWT no configurada")
-        payload = jose_jwt.decode(
-            token,
-            settings.SUPABASE_JWT_SECRET,
-            algorithms=["HS256"],
-            options={"verify_aud": False, "verify_exp": True},
-        )
-        # GoTrue pone el rol de la aplicación en user_metadata.role
-        user_role = payload.get("user_metadata", {}).get("role")
-        if not user_role:
-            # Fallback: claim "role" estándar (puede ser "authenticated" en GoTrue)
-            user_role = payload.get("role")
-
-        if user_role != "ADMIN":
-            raise HTTPException(status_code=403, detail="Solo un ADMIN puede acceder a personas")
-
-        return user_role
-
-    except JWTError:
-        raise HTTPException(status_code=401, detail="Token inválido o expirado")
-    except Exception as e:
-        logger.error("_verify_admin_role_failed", error=str(e))
-        raise HTTPException(status_code=401, detail="Error verificando token")
+    """Verifica que el usuario sea ADMIN usando el rol de la BD."""
+    return await require_admin(request)
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -514,29 +498,38 @@ async def health_check():
 async def get_metricas(
     request: Request,
     oficina_origen: Optional[str] = None,
+    oficina_destino: Optional[str] = None,
     fecha_desde: Optional[str] = None,
     fecha_hasta: Optional[str] = None,
     tipo_documento: Optional[str] = None,
-    user_office: Optional[str] = Depends(get_user_office),
+    user_info: tuple = Depends(get_user_office_and_role),
     client: httpx.AsyncClient = Depends(get_supabase_client),
 ):
-    """Obtener métricas para el dashboard. Filtrado automático por oficina del usuario (SECRETARIO)."""
+    """Obtener métricas para el dashboard.
+
+    Coherente con /api/documentos: la visibilidad por oficina se aplica solo a
+    SECRETARIO; un ADMIN ve todos los documentos (salvo filtro manual).
+    """
+    user_office, user_role = user_info
+    es_secretario = user_role == "SECRETARIO" and bool(user_office)
     try:
         # Construir parámetros base
         params = [
             ("select", "estado,fecha_documento,oficina_origen_sigla,tipo_doc_codigo,eliminado_en"),
         ]
 
-        # Filtrado automático por oficina del usuario (SECRETARIO): solo puede
-        # ver documentos donde su oficina es origen O destino.
-        if user_office:
-            params.append(("or", f"(oficina_origen_sigla.eq.{user_office},oficina_destino_sigla.eq.{user_office})"))
+        # Visibilidad automatica SOLO para SECRETARIO (coherente con
+        # /api/documentos). Un ADMIN no lleva filtro de oficina.
+        if es_secretario:
+            params.append(("oficina_origen_sigla", f"eq.{user_office}"))
 
         # Filtro manual de oficina de origen: se aplica ADEMAS de la
         # visibilidad del SECRETARIO (antes solo se aplicaba a ADMIN y el
         # selector del dashboard no cambiaba el total).
         if oficina_origen:
             params.append(("oficina_origen_sigla", f"eq.{oficina_origen}"))
+        if oficina_destino:
+            params.append(("oficina_destino_sigla", f"eq.{oficina_destino}"))
 
         if tipo_documento:
             params.append(("tipo_doc_codigo", f"eq.{tipo_documento}"))
@@ -598,12 +591,13 @@ async def get_metricas(
 
         params_mes = [("select", "id")]
 
-        # Misma combinacion que arriba: visibilidad del SECRETARIO (or) AND
-        # filtro manual de oficina de origen.
-        if user_office:
-            params_mes.append(("or", f"(oficina_origen_sigla.eq.{user_office},oficina_destino_sigla.eq.{user_office})"))
+        # Misma regla que arriba: visibilidad SOLO para SECRETARIO + filtro manual.
+        if es_secretario:
+            params_mes.append(("oficina_origen_sigla", f"eq.{user_office}"))
         if oficina_origen:
             params_mes.append(("oficina_origen_sigla", f"eq.{oficina_origen}"))
+        if oficina_destino:
+            params_mes.append(("oficina_destino_sigla", f"eq.{oficina_destino}"))
 
         if tipo_documento:
             params_mes.append(("tipo_doc_codigo", f"eq.{tipo_documento}"))
@@ -654,6 +648,25 @@ async def create_documento(
             raise HTTPException(status_code=403, detail="Solo puedes crear documentos de tu oficina")
 
     try:
+        # Un correlativo eliminado (soft) se puede reutilizar: el indice unico
+        # parcial solo cubre filas activas. Validamos duplicado aqui para
+        # devolver 409 en vez del 500 de PostgREST.
+        existe = await client.get(
+            "/rest/v1/documentos",
+            params={
+                "correlativo": f"eq.{data.correlativo}",
+                "eliminado_en": "is.null",
+                "select": "id",
+                "limit": 1,
+            },
+        )
+        existe.raise_for_status()
+        if existe.json():
+            raise HTTPException(
+                status_code=409,
+                detail=f"Ya existe un documento activo con el correlativo '{data.correlativo}'",
+            )
+
         payload = data.model_dump(exclude={"telegram_user_id"})
         payload["creado_por"] = user.id
         # The DB has no server-side defaults for these columns (SQLAlchemy
@@ -704,6 +717,8 @@ async def create_documento(
             logger.warning("graphify_index_failed", error=str(e), doc_id=doc_id)
 
         return DocumentoResponse(**created[0])
+    except HTTPException:
+        raise
     except httpx.HTTPStatusError as e:
         logger.error("create_documento_failed", error=str(e), response=e.response.text)
         raise HTTPException(status_code=500, detail=f"Error insertando documento: {e.response.text}")
@@ -759,9 +774,11 @@ async def list_documentos(
     boolean_filters: list[str] = []
 
     if user_role == "SECRETARIO" and user_office:
-        boolean_filters.append(
-            f"or(oficina_origen_sigla.eq.{user_office},oficina_destino_sigla.eq.{user_office})"
-        )
+        # Un SECRETARIO solo ve documentos EMITIDOS por su oficina.
+        boolean_filters.append(f"oficina_origen_sigla.eq.{user_office}")
+        # El destino si es filtrable: son las oficinas a las que envia sus docs.
+        if destino:
+            boolean_filters.append(f"oficina_destino_sigla.eq.{destino}")
     else:
         # ADMIN: filtros manuales
         if origen:
@@ -950,11 +967,18 @@ async def update_documento(
 async def delete_documento(
     doc_id: str,
     request: Request,
+    permanent: bool = False,
     user_info: tuple = Depends(get_user_office_and_role),
     client: httpx.AsyncClient = Depends(get_supabase_client),
 ):
-    """Eliminar documento (soft delete)."""
+    """Eliminar documento.
+
+    permanent=false (default): borrado logico (eliminado_en), como siempre.
+    permanent=true: borrado fisico SOLO para ADMIN (libera el correlativo).
+    """
     user_office, user_role = user_info
+    if permanent and user_role != "ADMIN":
+        raise HTTPException(status_code=403, detail="Solo un ADMIN puede eliminar permanentemente")
 
     try:
         result = await client.get(f"/rest/v1/documentos?id=eq.{doc_id}")
@@ -968,19 +992,33 @@ async def delete_documento(
             if doc.get("oficina_origen_sigla") != user_office and doc.get("oficina_destino_sigla") != user_office:
                 raise HTTPException(status_code=403, detail="Sin acceso a este documento")
 
-        # Soft delete
-        payload = {"eliminado_en": datetime.utcnow().isoformat()}
-        result = await client.patch(f"/rest/v1/documentos?id=eq.{doc_id}", json=payload, headers={"Prefer": "return=representation"})
+        if permanent:
+            result = await client.delete(
+                "/rest/v1/documentos",
+                params={"id": f"eq.{doc_id}"},
+                headers={"Prefer": "return=representation"},
+            )
+        else:
+            payload = {"eliminado_en": datetime.utcnow().isoformat()}
+            result = await client.patch(
+                "/rest/v1/documentos",
+                params={"id": f"eq.{doc_id}"},
+                json=payload,
+                headers={"Prefer": "return=representation"},
+            )
         result.raise_for_status()
 
-        # Eliminar de Graphify
+        # Eliminar de Graphify (ambos modos)
         try:
             if graphify_client:
                 await graphify_client.delete(f"/documentos/{doc_id}", timeout=10)
         except Exception as e:
             logger.warning("graphify_delete_failed", error=str(e), doc_id=doc_id)
 
-        return {"message": "Documento eliminado", "id": doc_id}
+        mensaje = "Documento eliminado permanentemente" if permanent else "Documento eliminado"
+        return {"message": mensaje, "id": doc_id}
+    except HTTPException:
+        raise
     except httpx.HTTPStatusError as e:
         logger.error("delete_documento_failed", error=str(e), response=e.response.text)
         raise HTTPException(status_code=500, detail=f"Error eliminando documento: {e.response.text}")
@@ -997,12 +1035,19 @@ async def get_pendientes(
     request: Request,
     oficina: Optional[str] = None,
     tipo: Optional[str] = None,
+    user_info: tuple = Depends(get_user_office_and_role),
     client: httpx.AsyncClient = Depends(get_supabase_client),
 ):
-    """Obtener correlativos pendientes por oficina/tipo."""
+    """Obtener correlativos pendientes por oficina/tipo.
+
+    Un SECRETARIO solo ve los pendientes de su propia oficina de origen.
+    """
+    user_office, user_role = user_info
     try:
         params = {"select": "correlativo", "eliminado_en": "is.null", "order": "correlativo"}
-        if oficina:
+        if user_role == "SECRETARIO" and user_office:
+            params["oficina_origen_sigla"] = f"eq.{user_office}"
+        elif oficina:
             params["oficina_origen_sigla"] = f"eq.{oficina}"
         if tipo:
             params["tipo_doc_codigo"] = f"eq.{tipo}"
@@ -1382,6 +1427,55 @@ async def listar_oficinas(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.delete("/api/oficinas/{sigla}")
+async def eliminar_oficina(
+    sigla: str,
+    permanent: bool = False,
+    _admin: str = Depends(require_admin),
+    client: httpx.AsyncClient = Depends(get_supabase_client),
+):
+    """Eliminar oficina (solo ADMIN).
+
+    permanent=false (default): borrado logico (activa=false).
+    permanent=true: borrado fisico; 409 si hay documentos/personas que la usan.
+    """
+    try:
+        if permanent:
+            result = await client.delete(
+                "/rest/v1/oficinas",
+                params={"sigla": f"eq.{sigla}"},
+                headers={"Prefer": "return=representation"},
+            )
+            if result.status_code == 409 or "foreign key" in result.text.lower():
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"No se puede eliminar '{sigla}' permanentemente: hay registros que la usan",
+                )
+            result.raise_for_status()
+            if not result.json():
+                raise HTTPException(status_code=404, detail="Oficina no encontrada")
+            return {"message": "Oficina eliminada permanentemente", "sigla": sigla}
+
+        result = await client.patch(
+            "/rest/v1/oficinas",
+            params={"sigla": f"eq.{sigla}"},
+            json={"activa": False, "actualizada_en": datetime.utcnow().isoformat()},
+            headers={"Prefer": "return=representation"},
+        )
+        result.raise_for_status()
+        if not result.json():
+            raise HTTPException(status_code=404, detail="Oficina no encontrada")
+        return {"message": "Oficina eliminada", "sigla": sigla}
+    except HTTPException:
+        raise
+    except httpx.HTTPStatusError as e:
+        logger.error("eliminar_oficina_failed", error=str(e), response=e.response.text)
+        raise HTTPException(status_code=500, detail=f"Error eliminando oficina: {e.response.text}")
+    except Exception as e:
+        logger.error("eliminar_oficina_failed", error=str(e))
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.get("/api/tipos-documento")
 async def listar_tipos_documento(
     request: Request,
@@ -1401,6 +1495,154 @@ async def listar_tipos_documento(
         return result.json()
     except Exception as e:
         logger.error("listar_tipos_documento_failed", error=str(e))
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+class TipoDocumentoCreate(BaseModel):
+    codigo: str
+    nombre: str
+    prefijo_correlativo: str = ""
+    regla_secuencial: dict = {}
+    plazo_dias_respuesta: int = 5
+    requiere_anexos: bool = False
+    activo: bool = True
+
+
+class TipoDocumentoResponse(BaseModel):
+    codigo: str
+    nombre: str
+    prefijo_correlativo: str = ""
+    regla_secuencial: dict = {}
+    plazo_dias_respuesta: int = 5
+    requiere_anexos: bool = False
+    activo: bool = True
+    creado_en: Optional[str] = None
+    actualizado_en: Optional[str] = None
+
+
+@app.post("/api/tipos-documento", response_model=TipoDocumentoResponse, status_code=201)
+async def crear_tipo_documento(
+    tipo: TipoDocumentoCreate,
+    _admin: str = Depends(require_admin),
+    client: httpx.AsyncClient = Depends(get_supabase_client),
+):
+    """Crear un tipo de documento (solo ADMIN)."""
+    codigo = (tipo.codigo or "").strip().upper()
+    if not codigo:
+        raise HTTPException(status_code=400, detail="El código es obligatorio")
+
+    try:
+        existe = await client.get(
+            "/rest/v1/tipos_documento",
+            params={"codigo": f"eq.{codigo}", "select": "codigo", "limit": 1},
+        )
+        existe.raise_for_status()
+        if existe.json():
+            raise HTTPException(status_code=409, detail=f"El tipo '{codigo}' ya existe")
+
+        ahora = datetime.utcnow().isoformat()
+        payload = tipo.model_dump()
+        payload["codigo"] = codigo
+        payload["creado_en"] = ahora
+        payload["actualizado_en"] = ahora
+        result = await client.post(
+            "/rest/v1/tipos_documento",
+            json=payload,
+            headers={"Prefer": "return=representation"},
+        )
+        result.raise_for_status()
+        return TipoDocumentoResponse(**result.json()[0])
+    except HTTPException:
+        raise
+    except httpx.HTTPStatusError as e:
+        logger.error("crear_tipo_documento_failed", error=str(e), response=e.response.text)
+        raise HTTPException(status_code=500, detail=f"Error creando tipo: {e.response.text}")
+    except Exception as e:
+        logger.error("crear_tipo_documento_failed", error=str(e))
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.put("/api/tipos-documento/{codigo}", response_model=TipoDocumentoResponse)
+async def actualizar_tipo_documento(
+    codigo: str,
+    tipo: TipoDocumentoCreate,
+    _admin: str = Depends(require_admin),
+    client: httpx.AsyncClient = Depends(get_supabase_client),
+):
+    """Editar un tipo de documento (solo ADMIN)."""
+    payload = tipo.model_dump()
+    payload.pop("codigo", None)  # la PK no se cambia
+    payload["actualizado_en"] = datetime.utcnow().isoformat()
+
+    try:
+        result = await client.patch(
+            "/rest/v1/tipos_documento",
+            params={"codigo": f"eq.{codigo}"},
+            json=payload,
+            headers={"Prefer": "return=representation"},
+        )
+        result.raise_for_status()
+        datos = result.json()
+        if not datos:
+            raise HTTPException(status_code=404, detail="Tipo de documento no encontrado")
+        return TipoDocumentoResponse(**datos[0])
+    except HTTPException:
+        raise
+    except httpx.HTTPStatusError as e:
+        logger.error("actualizar_tipo_documento_failed", error=str(e), response=e.response.text)
+        raise HTTPException(status_code=500, detail=f"Error actualizando tipo: {e.response.text}")
+    except Exception as e:
+        logger.error("actualizar_tipo_documento_failed", error=str(e))
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.delete("/api/tipos-documento/{codigo}")
+async def eliminar_tipo_documento(
+    codigo: str,
+    permanent: bool = False,
+    _admin: str = Depends(require_admin),
+    client: httpx.AsyncClient = Depends(get_supabase_client),
+):
+    """Eliminar tipo de documento (solo ADMIN).
+
+    permanent=false (default): borrado logico (activo=false).
+    permanent=true: borrado fisico; si hay documentos que lo usan (FK
+    RESTRICT) se devuelve 409 en vez de 500.
+    """
+    try:
+        if permanent:
+            result = await client.delete(
+                "/rest/v1/tipos_documento",
+                params={"codigo": f"eq.{codigo}"},
+                headers={"Prefer": "return=representation"},
+            )
+            if result.status_code == 409 or "foreign key" in result.text.lower():
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"No se puede eliminar '{codigo}' permanentemente: hay documentos que lo usan",
+                )
+            result.raise_for_status()
+            if not result.json():
+                raise HTTPException(status_code=404, detail="Tipo de documento no encontrado")
+            return {"message": "Tipo de documento eliminado permanentemente", "codigo": codigo}
+
+        result = await client.patch(
+            "/rest/v1/tipos_documento",
+            params={"codigo": f"eq.{codigo}"},
+            json={"activo": False, "actualizado_en": datetime.utcnow().isoformat()},
+            headers={"Prefer": "return=representation"},
+        )
+        result.raise_for_status()
+        if not result.json():
+            raise HTTPException(status_code=404, detail="Tipo de documento no encontrado")
+        return {"message": "Tipo de documento eliminado", "codigo": codigo}
+    except HTTPException:
+        raise
+    except httpx.HTTPStatusError as e:
+        logger.error("eliminar_tipo_documento_failed", error=str(e), response=e.response.text)
+        raise HTTPException(status_code=500, detail=f"Error eliminando tipo: {e.response.text}")
+    except Exception as e:
+        logger.error("eliminar_tipo_documento_failed", error=str(e))
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -1571,6 +1813,53 @@ async def get_persona_oficina(
 # ─────────────────────────────────────────────────────────────────
 # ENDPOINT - USUARIOS UNIFICADO
 # ─────────────────────────────────────────────────────────────────
+async def _validar_duplicado_usuario(
+    client: httpx.AsyncClient,
+    email=None,
+    username=None,
+    telegram_user_id=None,
+    excluir_id: Optional[str] = None,
+) -> Optional[str]:
+    """Devuelve un mensaje si email/username/telegram ya pertenecen a otra persona."""
+    for campo, valor, mensaje in (
+        ("email", email, "El email ya está registrado"),
+        ("username", username, "El username ya está en uso"),
+        ("telegram_user_id", telegram_user_id, "El telegram_user_id ya está asignado"),
+    ):
+        if not valor:
+            continue
+        try:
+            respuesta = await client.get(
+                "/rest/v1/personas",
+                params={campo: f"eq.{valor}", "select": "id", "limit": 1},
+            )
+            if respuesta.status_code != 200:
+                continue
+            filas = respuesta.json()
+            if filas and (not excluir_id or filas[0].get("id") != excluir_id):
+                return f"{mensaje}: {valor}"
+        except Exception as e:
+            logger.warning("validar_duplicado_usuario_failed", error=str(e))
+    return None
+
+
+async def _rollback_auth_user(user_id: str) -> None:
+    """Borra el usuario de Auth si fallo la creacion en personas."""
+    try:
+        async with httpx.AsyncClient(
+            base_url=SUPABASE_URL,
+            headers={
+                "apikey": SUPABASE_SERVICE_ROLE_KEY,
+                "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+            },
+            timeout=30.0,
+        ) as admin_client:
+            await admin_client.delete(f"/auth/v1/admin/users/{user_id}")
+        logger.warning("auth_rollback_ok", user_id=user_id)
+    except Exception as e:
+        logger.error("auth_rollback_failed", error=str(e), user_id=user_id)
+
+
 @app.post("/api/usuarios", status_code=201)
 async def crear_usuario(
     data: UsuarioCreate,
@@ -1582,6 +1871,15 @@ async def crear_usuario(
     if current_user.role != "ADMIN":
         raise HTTPException(status_code=403, detail="Solo ADMIN puede crear usuarios")
 
+    # 0. Duplicados antes de tocar Auth
+    duplicado = await _validar_duplicado_usuario(
+        client, data.email, data.username, data.telegram_user_id
+    )
+    if duplicado:
+        raise HTTPException(status_code=409, detail=duplicado)
+
+    user_id = None
+    persona_creada = False
     try:
         # 1. Crear en Auth (GoTrue via Kong admin API)
         async with httpx.AsyncClient(
@@ -1600,10 +1898,11 @@ async def crear_usuario(
                 }
             }
             auth_resp = await admin_client.post("/auth/v1/admin/users", json=auth_payload)
+            if auth_resp.status_code in (409, 422) or "already" in auth_resp.text.lower():
+                raise HTTPException(status_code=409, detail=f"El email '{data.email}' ya está registrado")
             if auth_resp.status_code != 200:
                 raise HTTPException(status_code=500, detail=f"Error en Auth: {auth_resp.text}")
-            auth_user = auth_resp.json()
-            user_id = auth_user["id"]
+            user_id = auth_resp.json()["id"]
 
         # 2. Crear en personas
         persona_payload = {
@@ -1622,10 +1921,19 @@ async def crear_usuario(
             timeout=30.0,
         ) as admin_client:
             persona_resp = await admin_client.post("/rest/v1/personas", json=persona_payload, headers={"Prefer": "return=representation"})
+            if persona_resp.status_code == 409 or "duplicate key" in persona_resp.text.lower():
+                raise HTTPException(status_code=409, detail="El usuario ya está registrado en personas")
             persona_resp.raise_for_status()
+            persona_creada = True
 
         return {"message": "Usuario creado", "id": user_id}
+    except HTTPException:
+        if user_id and not persona_creada:
+            await _rollback_auth_user(user_id)
+        raise
     except Exception as e:
+        if user_id and not persona_creada:
+            await _rollback_auth_user(user_id)
         logger.error("crear_usuario_failed", error=str(e))
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -1641,6 +1949,12 @@ async def actualizar_usuario(
     """Actualizar usuario (Auth y/o Persona)."""
     if current_user.role != "ADMIN":
         raise HTTPException(status_code=403, detail="Solo ADMIN puede actualizar usuarios")
+
+    duplicado = await _validar_duplicado_usuario(
+        client, data.email, data.username, data.telegram_user_id, excluir_id=usuario_id
+    )
+    if duplicado:
+        raise HTTPException(status_code=409, detail=duplicado)
 
     try:
         # Actualizar Auth si se proporciona password/email/role
@@ -1658,6 +1972,8 @@ async def actualizar_usuario(
                 if data.role:
                     auth_payload["user_metadata"] = {"role": data.role}
                 auth_resp = await admin_client.put(f"/auth/v1/admin/users/{usuario_id}", json=auth_payload)
+                if auth_resp.status_code in (409, 422) or "already" in auth_resp.text.lower():
+                    raise HTTPException(status_code=409, detail=f"El email '{data.email}' ya está registrado")
                 if auth_resp.status_code not in (200, 204):
                     logger.warning("auth_update_warning", status=auth_resp.status_code, resp=auth_resp.text)
 
@@ -1690,6 +2006,8 @@ async def actualizar_usuario(
                     json=persona_payload,
                     headers={"Prefer": "return=representation"}
                 )
+                if persona_resp.status_code == 409 or "duplicate key" in persona_resp.text.lower():
+                    raise HTTPException(status_code=409, detail="El username/email/telegram_user_id ya está en uso")
                 persona_resp.raise_for_status()
                 if not persona_resp.json():
                     raise HTTPException(status_code=404, detail="Usuario no encontrado en personas")

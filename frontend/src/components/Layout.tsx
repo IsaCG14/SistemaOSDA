@@ -12,7 +12,7 @@ const navigation = [
   { name: 'Oficinas', href: '/oficinas', icon: Building2 },
   { name: 'Tipos de Documento', href: '/tipos-documento', icon: FileStack },
   { name: 'Usuarios', href: '/usuarios', icon: Users, adminOnly: true },
-  { name: 'Consultas', href: '/consultas', icon: Search },
+  { name: 'Consultas', href: '/consultas', icon: Search, adminOnly: true },
   { name: 'Configuración', href: '/configuracion', icon: Settings, adminOnly: true },
 ]
 

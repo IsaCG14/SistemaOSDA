@@ -81,6 +81,8 @@ class BaseVisionProcessor(ABC):
     def _parse_vision_response(self, text: str) -> Dict[str, Any]:
         """Parsea respuesta del modelo de visión."""
         try:
+            if not text:
+                return {}
             # Buscar JSON en la respuesta
             start = text.find("{")
             end = text.rfind("}") + 1
@@ -88,7 +90,7 @@ class BaseVisionProcessor(ABC):
                 json_str = text[start:end]
                 return json.loads(json_str)
         except Exception as e:
-            logger.warning("Failed to parse vision response as JSON", error=str(e))
+            logger.warning("Failed to parse vision response as JSON: %s", e)
         return {}
 
 
@@ -158,7 +160,7 @@ Reglas:
                     parsed = self._parse_vision_response(data.get("response", ""))
                     
                     if not parsed:
-                        logger.warning("Empty parsed result, retrying", attempt=attempt+1)
+                        logger.warning("Empty parsed result, retrying (attempt %s)", attempt + 1)
                         await self._wait_before_retry(attempt)
                         continue
                     
@@ -183,11 +185,11 @@ Reglas:
                     )
                     
             except httpx.TimeoutException:
-                logger.warning("Ollama timeout", attempt=attempt+1)
+                logger.warning("Ollama timeout (attempt %s)", attempt + 1)
             except httpx.HTTPStatusError as e:
-                logger.error("Ollama HTTP error", status=e.response.status_code)
+                logger.error("Ollama HTTP error: status=%s", e.response.status_code)
             except Exception as e:
-                logger.error("Ollama processing error", error=str(e))
+                logger.error("Ollama processing error: %s", e)
             
             if attempt < max_retries - 1:
                 await self._wait_before_retry(attempt)
@@ -214,7 +216,7 @@ Reglas:
 class NVIDIAVisionProcessor(BaseVisionProcessor):
     """Procesador OCR usando NVIDIA Cloud API (Nemotron 3 Ultra / Gemma)."""
     
-    def __init__(self, api_key: str, model: str = "google/gemma-4-31b-it"):
+    def __init__(self, api_key: str, model: str = "nvidia/nemotron-3.5-super-vl-120b-a12b"):
         # NVIDIA usa endpoint diferente
         super().__init__("https://integrate.api.nvidia.com/v1", model)
         self.api_key = api_key
@@ -273,6 +275,11 @@ Reglas:
             "max_tokens": 1024,
             "temperature": 0.1,
             "top_p": 0.9,
+            # Modelos de razonamiento (p. ej. nemotron-*-vl) devuelven content=null
+            # y ponen el texto en reasoning_content. Desactivamos el razonamiento
+            # para que la respuesta venga en "content" como JSON.
+            "chat_template_kwargs": {"thinking": False},
+            "reasoning_budget": 0,
         }
         
         headers = {
@@ -292,11 +299,14 @@ Reglas:
                     response.raise_for_status()
                     data = response.json()
                     
-                    content = data["choices"][0]["message"]["content"]
+                    content = data["choices"][0]["message"].get("content")
+                    if not content:
+                        # Modelos de razonamiento: último recurso.
+                        content = data["choices"][0]["message"].get("reasoning_content")
                     parsed = self._parse_vision_response(content)
                     
                     if not parsed:
-                        logger.warning("Empty parsed result, retrying", attempt=attempt+1)
+                        logger.warning("Empty parsed result, retrying (attempt %s)", attempt + 1)
                         await self._wait_before_retry(attempt)
                         continue
                     
@@ -321,11 +331,11 @@ Reglas:
                     )
                     
             except httpx.TimeoutException:
-                logger.warning("NVIDIA API timeout", attempt=attempt+1)
+                logger.warning("NVIDIA API timeout (attempt %s)", attempt + 1)
             except httpx.HTTPStatusError as e:
-                logger.error("NVIDIA API HTTP error", status=e.response.status_code)
+                logger.error("NVIDIA API HTTP error: status=%s", e.response.status_code)
             except Exception as e:
-                logger.error("NVIDIA processing error", error=str(e))
+                logger.error("NVIDIA processing error: %s", e)
             
             if attempt < max_retries - 1:
                 await self._wait_before_retry(attempt)
@@ -349,16 +359,77 @@ Reglas:
         )
 
 
-def get_vision_processor(provider: str, **kwargs) -> BaseVisionProcessor:
-    """Factory para obtener procesador de visión según proveedor."""
+def get_vision_processor(provider: Optional[str] = None, **kwargs) -> BaseVisionProcessor:
+    """Factory para obtener procesador de visión según proveedor.
+
+    Si `provider` es None, se toma de la configuración (settings.VISION_PROVIDER),
+    de modo que `get_vision_processor()` funcione sin argumentos.
+    """
+    if provider is None:
+        from app.core.config import settings
+        provider = (settings.VISION_PROVIDER or "ollama").lower()
     if provider == "nvidia":
         api_key = kwargs.get("api_key")
         if not api_key:
             raise ValueError("NVIDIA_API_KEY requerido para proveedor nvidia")
-        model = kwargs.get("model", "google/gemma-4-31b-it")
+        model = kwargs.get("model", "nvidia/nemotron-3.5-super-vl-120b-a12b")
         return NVIDIAVisionProcessor(api_key=api_key, model=model)
     else:
         # Default: Ollama
         ollama_url = kwargs.get("ollama_url", "http://ollama:11434")
         vision_model = kwargs.get("vision_model", "llava:latest")
         return VisionOCRProcessor(ollama_url=ollama_url, vision_model=vision_model)
+
+
+def _resultado_a_dict(result: "OCRResult") -> Dict[str, Any]:
+    """Convierte OCRResult al dict que espera el bot (handle_document)."""
+    return {
+        "tipo_documento": result.tipo_documento,
+        "correlativo": result.correlativo,
+        "fecha_documento": result.fecha_documento,
+        "fecha_recepcion": result.fecha_recepcion,
+        "remitente": result.remitente,
+        "destinatario": result.destinatario,
+        "asunto": result.asunto,
+        "oficina_origen": result.oficina_origen,
+        "oficina_destino": result.oficina_destino,
+        "folios": result.folios,
+        "anexos": result.anexos or [],
+        "observaciones": result.observaciones,
+        "confianza": result.confianza,
+        "accion_sugerida": result.accion_sugerida,
+        "estado": result.estado,
+    }
+
+
+async def process_document_vision(file_path: str, mime_type: str) -> Dict[str, Any]:
+    """Procesa un documento con el proveedor configurado y devuelve un dict.
+
+    Estructura: {"success": bool, "data": {...}, "confidence": float, "error": str|None}
+    """
+    from app.core.config import settings
+
+    provider = (settings.VISION_PROVIDER or "ollama").lower()
+    if provider == "nvidia":
+        processor = get_vision_processor(
+            "nvidia",
+            api_key=settings.NVIDIA_API_KEY,
+            model=settings.NVIDIA_VISION_MODEL,
+        )
+    else:
+        processor = get_vision_processor(
+            "ollama",
+            ollama_url=settings.OLLAMA_URL,
+            vision_model=settings.VISION_MODEL,
+        )
+
+    result = await processor.process(file_path, mime_type)
+    data = _resultado_a_dict(result)
+    success = result.confianza > 0 and not (result.observaciones or "").startswith("Error en OCR")
+    error = None if success else (result.observaciones or "Error desconocido")
+    return {
+        "success": success,
+        "data": data,
+        "confidence": result.confianza,
+        "error": error,
+    }

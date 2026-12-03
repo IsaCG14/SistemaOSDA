@@ -34,10 +34,10 @@ class Settings(BaseSettings):
     VISION_MODEL: str = "llava:latest"
     VISION_PROVIDER: str = "nvidia"
     NVIDIA_API_KEY: str = ""
-    NVIDIA_VISION_MODEL: str = "google/gemma-4-31b-it"
+    NVIDIA_VISION_MODEL: str = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 
     # Planificador de /consulta (lenguaje natural -> filtros seguros)
-    CONSULTA_IA_MODEL: str = "poolside/laguna-xs-2.1"
+    CONSULTA_IA_MODEL: str = "nvidia/ising-calibration-1.5-31b"
     CONSULTA_IA_MODEL_OLLAMA: str = "gemma4:cloud"
     CONSULTA_IA_TIMEOUT: int = 20
 

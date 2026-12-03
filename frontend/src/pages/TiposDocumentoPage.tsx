@@ -6,10 +6,13 @@ import {
   Clock, CheckCircle, XCircle
 } from 'lucide-react'
 import { TipoDocumento } from '../types'
+import { useAuth } from '../hooks/useAuth'
 import { LoadingSpinner } from '../components/LoadingSpinner'
 import { EmptyState } from '../components/EmptyState'
 
 export function TiposDocumentoPage() {
+  const { user } = useAuth()
+  const isAdmin = user?.role === 'ADMIN'
   const queryClient = useQueryClient()
   const [search, setSearch] = useState('')
   const [showModal, setShowModal] = useState(false)
@@ -57,13 +60,22 @@ export function TiposDocumentoPage() {
   })
 
   const deleteMutation = useMutation({
-    mutationFn: async (id: string) => {
-      await api.delete(`/tipos-documento/${id}`)
+    mutationFn: async ({ id, permanent }: { id: string; permanent: boolean }) => {
+      await api.delete(`/tipos-documento/${id}`, { params: permanent ? { permanent: true } : undefined })
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['tipos-documento'] })
     },
   })
+
+  const handleDelete = async (id: string) => {
+    if (!confirm('¿Eliminar este tipo de documento?')) return
+    const permanent = confirm(
+      '¿Eliminar PERMANENTEMENTE? Esta acción no se puede deshacer.\n\n' +
+      'Aceptar = borrado permanente | Cancelar = solo desactivar (borrado normal).'
+    )
+    await deleteMutation.mutateAsync({ id, permanent })
+  }
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
@@ -122,10 +134,12 @@ export function TiposDocumentoPage() {
           <h1 className="text-2xl font-bold text-heading">Tipos de Documento</h1>
           <p className="text-muted mt-1">Catálogo de tipos documentales y sus reglas</p>
         </div>
-        <button onClick={openCreate} className="btn-primary flex items-center gap-2">
-          <Plus className="w-4 h-4" />
-          Nuevo Tipo
-        </button>
+        {isAdmin && (
+          <button onClick={openCreate} className="btn-primary flex items-center gap-2">
+            <Plus className="w-4 h-4" />
+            Nuevo Tipo
+          </button>
+        )}
       </div>
 
       <div className="card p-4">
@@ -153,7 +167,7 @@ export function TiposDocumentoPage() {
                 <th className="px-4 py-3 text-left text-xs font-medium text-muted uppercase">Prefijo Correlativo</th>
                 <th className="px-4 py-3 text-left text-xs font-medium text-muted uppercase">Plazo (días)</th>
                 <th className="px-4 py-3 text-left text-xs font-medium text-muted uppercase">Requiere Anexos</th>
-                <th className="px-4 py-3 text-left text-xs font-medium text-muted uppercase">Acciones</th>
+                {isAdmin && <th className="px-4 py-3 text-left text-xs font-medium text-muted uppercase">Acciones</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-default">
@@ -172,35 +186,37 @@ export function TiposDocumentoPage() {
                       {tipo.requiere_anexos ? 'Sí' : 'No'}
                     </span>
                   </td>
-                  <td className="px-4 py-3">
-                    <div className="flex items-center gap-1">
-                      <button
-                        onClick={() => openEdit(tipo)}
-                        className="p-2 rounded-lg btn-ghost"
-                        aria-label="Editar"
-                      >
-                        <Edit className="w-4 h-4" />
-                      </button>
-                      <button
-                        onClick={() => deleteMutation.mutate(tipo.codigo)}
-                        disabled={deleteMutation.isPending}
-                        className="p-2 rounded-lg btn-ghost text-red-600 dark:text-red-400 hover:text-red-700 dark:hover:text-red-300"
-                        aria-label="Eliminar"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </td>
+                  {isAdmin && (
+                    <td className="px-4 py-3">
+                      <div className="flex items-center gap-1">
+                        <button
+                          onClick={() => openEdit(tipo)}
+                          className="p-2 rounded-lg btn-ghost"
+                          aria-label="Editar"
+                        >
+                          <Edit className="w-4 h-4" />
+                        </button>
+                        <button
+                          onClick={() => handleDelete(tipo.codigo)}
+                          disabled={deleteMutation.isPending}
+                          className="p-2 rounded-lg btn-ghost text-red-600 dark:text-red-400 hover:text-red-700 dark:hover:text-red-300"
+                          aria-label="Eliminar"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </td>
+                  )}
                 </tr>
               ))}
               {!filteredTipos.length && (
                 <tr>
-                  <td colSpan={6} className="px-4 py-12 text-center">
+                  <td colSpan={isAdmin ? 6 : 5} className="px-4 py-12 text-center">
                     <EmptyState
                       icon={FileStack}
                       title="No hay tipos de documento"
-                      description={search ? 'No se encontraron tipos con ese filtro' : 'Comience creando el primer tipo de documento'}
-                      action={<button onClick={openCreate} className="btn-primary">Crear tipo</button>}
+                      description={search ? 'No se encontraron tipos con ese filtro' : (isAdmin ? 'Comience creando el primer tipo de documento' : 'No hay tipos registrados')}
+                      action={isAdmin ? <button onClick={openCreate} className="btn-primary">Crear tipo</button> : undefined}
                     />
                   </td>
                 </tr>

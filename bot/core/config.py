@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     VISION_MODEL: str = "llava:latest"
     VISION_PROVIDER: str = "nvidia"
     NVIDIA_API_KEY: str = ""
-    NVIDIA_VISION_MODEL: str = "google/gemma-4-31b-it"
+    NVIDIA_VISION_MODEL: str = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 
     # Telegram
     TELEGRAM_BOT_TOKEN: str = ""

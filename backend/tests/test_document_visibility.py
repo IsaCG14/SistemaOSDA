@@ -72,8 +72,24 @@ class DocumentVisibilityTests(unittest.IsolatedAsyncioTestCase):
 
         params = dict(client.get.await_args.kwargs["params"])
         self.assertIn("oficina_origen_sigla.eq.OTIC", params["and"])
-        self.assertIn("oficina_destino_sigla.eq.OTIC", params["and"])
+        self.assertNotIn("oficina_destino_sigla.eq.OTIC", params["and"])
         self.assertIn("correlativo.ilike.*entrega*", params["and"])
+
+    async def test_secretario_destino_filter_se_aplica(self):
+        client = MagicMock()
+        client.get = AsyncMock(return_value=FakeResponse([], headers={"content-range": "*/0"}))
+
+        await list_documentos(
+            request=MagicMock(),
+            response=Response(),
+            oficina_destino_sigla="OGH",
+            user_info=("OTIC", "SECRETARIO"),
+            client=client,
+        )
+
+        params = dict(client.get.await_args.kwargs["params"])
+        self.assertIn("oficina_origen_sigla.eq.OTIC", params["and"])
+        self.assertIn("oficina_destino_sigla.eq.OGH", params["and"])
 
     async def test_delete_marks_eliminado_en_instead_of_archiving(self):
         client = MagicMock()

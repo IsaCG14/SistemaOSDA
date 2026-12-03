@@ -47,7 +47,7 @@ export function App() {
         <Route path="/tipos-documento" element={<TiposDocumentoPage />} />
         <Route path="/usuarios" element={<PrivateRoute adminOnly><PersonasPage /></PrivateRoute>} />
         <Route path="/personas" element={<Navigate to="/usuarios" replace />} />
-        <Route path="/consultas" element={<ConsultasPage />} />
+        <Route path="/consultas" element={<PrivateRoute adminOnly><ConsultasPage /></PrivateRoute>} />
         <Route path="/configuracion" element={<ConfiguracionPage />} />
       </Route>
       <Route path="*" element={<Navigate to="/dashboard" replace />} />

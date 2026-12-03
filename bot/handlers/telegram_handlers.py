@@ -26,6 +26,30 @@ def _normalize_text(value: str) -> str:
     )
 
 
+def _configured_topic_id() -> Optional[int]:
+    """Topic documental configurado (3073), o None si no hay."""
+    raw = get_settings_instance().TELEGRAM_DOCUMENT_TOPIC_ID
+    try:
+        return int(raw) if raw else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _reply(update: Update, text: str, **kwargs):
+    """reply_text que SIEMPRE responde en el topic del mensaje entrante.
+
+    En PTB 20.7 `Message.reply_text` no arrastra el message_thread_id del foro,
+    por lo que las respuestas caian en el chat principal (topic 1). Aqui se
+    inyecta el thread del mensaje o, en su defecto, el topic configurado (3073).
+    """
+    thread_id = getattr(getattr(update, "message", None), "message_thread_id", None)
+    if thread_id is None:
+        thread_id = _configured_topic_id()
+    if thread_id is not None:
+        kwargs.setdefault("message_thread_id", thread_id)
+    return getattr(update.message, "reply_text")(text, **kwargs)
+
+
 # Alias en lenguaje natural -> código real de la columna tipo_doc_codigo.
 _TIPO_ALIASES = {
     "memo": "MEMO", "memos": "MEMO",
@@ -89,7 +113,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "**Catálogos:**\n"
         "/oficinas · /tipos · /ayuda"
     )
-    await update.message.reply_text(welcome, parse_mode="Markdown")
+    await _reply(update, welcome, parse_mode="Markdown")
 
 
 async def ayuda_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -120,10 +144,10 @@ async def oficinas_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for sigla, nombre in oficinas:
             texto += f"• `{sigla}` - {nombre}\n"
         
-        await update.message.reply_text(texto, parse_mode="Markdown")
+        await _reply(update, texto, parse_mode="Markdown")
     except Exception as e:
         logger.error(f"Error en oficinas_command: {e}")
-        await update.message.reply_text("❌ Error obteniendo oficinas")
+        await _reply(update, "❌ Error obteniendo oficinas")
 
 
 async def tipos_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -149,7 +173,7 @@ async def tipos_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for codigo, nombre, plazo in tipos:
         texto += f"• `{codigo}` - {nombre} (plazo: {plazo})\n"
     
-    await update.message.reply_text(texto, parse_mode="Markdown")
+    await _reply(update, texto, parse_mode="Markdown")
 
 
 async def pendientes_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -174,10 +198,10 @@ async def pendientes_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         else:
             texto = "✅ No hay documentos pendientes."
         
-        await update.message.reply_text(texto, parse_mode="Markdown")
+        await _reply(update, texto, parse_mode="Markdown")
     except Exception as e:
         logger.error(f"Error en pendientes_command: {e}")
-        await update.message.reply_text("❌ Error consultando pendientes")
+        await _reply(update, "❌ Error consultando pendientes")
 
 
 async def correlativo_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -188,7 +212,7 @@ async def correlativo_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     
     args = context.args
     if len(args) < 2:
-        await update.message.reply_text(
+        await _reply(update, 
             "Uso: `/correlativo <oficina> <tipo>`\n"
             "Ej: `/correlativo OTIC MEMO`",
             parse_mode="Markdown"
@@ -211,17 +235,17 @@ async def correlativo_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
 
         if result and result.get("correlativo"):
-            await update.message.reply_text(
+            await _reply(update, 
                 f"🔢 **Último correlativo:**\n"
                 f"`{result['correlativo']}`\n"
                 f"📅 Fecha: {result.get('fecha', 'N/A')}",
                 parse_mode="Markdown"
             )
         else:
-            await update.message.reply_text(f"📭 No hay correlativos para {oficina} - {tipo}")
+            await _reply(update, f"📭 No hay correlativos para {oficina} - {tipo}")
     except Exception as e:
         logger.error(f"Error en correlativo_command: {e}")
-        await update.message.reply_text("❌ Error consultando correlativo")
+        await _reply(update, "❌ Error consultando correlativo")
 
 
 async def buscar_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -232,7 +256,7 @@ async def buscar_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     args = context.args
     if not args:
-        await update.message.reply_text("Uso: `/buscar <término>`", parse_mode="Markdown")
+        await _reply(update, "Uso: `/buscar <término>`", parse_mode="Markdown")
         return
     
     termino = " ".join(args)
@@ -250,10 +274,10 @@ async def buscar_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             texto = f"📭 No se encontraron documentos con '{termino}'"
         
-        await update.message.reply_text(texto, parse_mode="Markdown")
+        await _reply(update, texto, parse_mode="Markdown")
     except Exception as e:
         logger.error(f"Error en buscar_command: {e}")
-        await update.message.reply_text("❌ Error en búsqueda")
+        await _reply(update, "❌ Error en búsqueda")
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -310,7 +334,7 @@ async def _listar_documentos(
         if editar_mensaje:
             await editar_mensaje.edit_text("❌ El servicio no respondió, intenta de nuevo.")
         else:
-            await update.message.reply_text("❌ El servicio no respondió, intenta de nuevo.")
+            await _reply(update, "❌ El servicio no respondió, intenta de nuevo.")
         return
 
     hay_mas = len(docs) > PAGE_SIZE
@@ -321,7 +345,7 @@ async def _listar_documentos(
         if editar_mensaje:
             await editar_mensaje.edit_text(texto)
         else:
-            await update.message.reply_text(texto)
+            await _reply(update, texto)
         return
 
     texto = f"📋 **{titulo}** — pág {pagina + 1}\n\n"
@@ -352,7 +376,7 @@ async def _listar_documentos(
     if editar_mensaje:
         await editar_mensaje.edit_text(texto, parse_mode="Markdown", reply_markup=markup)
     else:
-        await update.message.reply_text(texto, parse_mode="Markdown", reply_markup=markup)
+        await _reply(update, texto, parse_mode="Markdown", reply_markup=markup)
 
 
 def _args_a_filtros(args, tipo: Optional[str] = None) -> Dict[str, Any]:
@@ -369,7 +393,7 @@ async def doc_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     args = context.args
     if not args:
-        await update.message.reply_text("Uso: `/doc <correlativo>`\nEj: `/doc OTIC-NOTA-2026-042`", parse_mode="Markdown")
+        await _reply(update, "Uso: `/doc <correlativo>`\nEj: `/doc OTIC-NOTA-2026-042`", parse_mode="Markdown")
         return
     correlativo = " ".join(args).strip().upper()
     try:
@@ -377,19 +401,19 @@ async def doc_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         docs = await consultar_documentos(search=correlativo, limit=20)
     except Exception as e:
         logger.error(f"doc_command_failed: {e}")
-        await update.message.reply_text("❌ El servicio no respondió, intenta de nuevo.")
+        await _reply(update, "❌ El servicio no respondió, intenta de nuevo.")
         return
 
     exacto = next((d for d in docs if (d.get("correlativo") or "").upper() == correlativo), None)
     if not exacto:
         if docs:
             sug = "\n".join(f"• `{d.get('correlativo')}`" for d in docs[:5])
-            await update.message.reply_text(
+            await _reply(update, 
                 f"📭 No hay documento exacto `{correlativo}`.\n\n¿Quisiste decir?:\n{sug}",
                 parse_mode="Markdown",
             )
         else:
-            await update.message.reply_text(f"📭 No se encontró `{correlativo}`.")
+            await _reply(update, f"📭 No se encontró `{correlativo}`.")
         return
 
     d = exacto
@@ -411,7 +435,7 @@ async def doc_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         texto += f"📄 Folios: {d['folios']}\n"
     if d.get("observaciones"):
         texto += f"💬 {(d['observaciones'] or '')[:200]}\n"
-    await update.message.reply_text(texto, parse_mode="Markdown")
+    await _reply(update, texto, parse_mode="Markdown")
 
 
 async def documentos_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -449,7 +473,7 @@ async def fecha_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     from bot.core.backend_client import parsear_fecha, extraer_tipo
     args = context.args
     if not args:
-        await update.message.reply_text(
+        await _reply(update, 
             "Uso: `/fecha <DD/MM/AAAA | MM/AAAA | AAAA> [tipo]`\n"
             "Ej: `/fecha 19/08/2026` · `/fecha 08/2026 memos`",
             parse_mode="Markdown",
@@ -458,7 +482,7 @@ async def fecha_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     tipo, resto = extraer_tipo(args)
     rango = parsear_fecha(" ".join(resto))
     if not rango:
-        await update.message.reply_text(
+        await _reply(update, 
             "❌ Fecha inválida. Usa `DD/MM/AAAA`, `MM/AAAA` o `AAAA`.",
             parse_mode="Markdown",
         )
@@ -476,7 +500,7 @@ async def estado_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     from bot.core.backend_client import ESTADOS_VALIDOS
     args = context.args
     if not args or args[0].upper() not in ESTADOS_VALIDOS:
-        await update.message.reply_text(
+        await _reply(update, 
             "Uso: `/estado <estado>`\nEstados: " + ", ".join(ESTADOS_VALIDOS),
             parse_mode="Markdown",
         )
@@ -491,7 +515,7 @@ async def oficina_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     args = context.args
     if not args:
-        await update.message.reply_text(
+        await _reply(update, 
             "Uso: `/oficina <SIGLA> [origen|destino]`\nEj: `/oficina OTIC` · `/oficina JUR destino`",
             parse_mode="Markdown",
         )
@@ -518,7 +542,7 @@ async def resumen_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ultimo = (r2.json() or [{}])[0]
     except Exception as e:
         logger.error(f"resumen_command_failed: {e}")
-        await update.message.reply_text("❌ El servicio no respondió, intenta de nuevo.")
+        await _reply(update, "❌ El servicio no respondió, intenta de nuevo.")
         return
 
     por_tipo = ", ".join(f"{t['count']} {t['tipo']}" for t in (m.get("por_tipo") or [])) or "—"
@@ -532,7 +556,7 @@ async def resumen_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• Último registro: `{ultimo.get('correlativo', '—')}` ({_fmt_fecha(ultimo.get('fecha_documento'))})\n\n"
         f"_Usa /doc <correlativo> para ver uno, /ayuda para todo el menú._"
     )
-    await update.message.reply_text(texto, parse_mode="Markdown")
+    await _reply(update, texto, parse_mode="Markdown")
 
 
 def _mensaje_fuera_ambito() -> str:
@@ -654,7 +678,7 @@ async def _ejecutar_plan(
             texto = encabezado + "\n" + _ficha_doc_texto(docs[0])
         else:
             texto = encabezado + "\n📭 No hay documentos que coincidan con la consulta."
-        await update.message.reply_text(texto, parse_mode="Markdown")
+        await _reply(update, texto, parse_mode="Markdown")
         return
 
     if intencion == "conteo":
@@ -666,7 +690,7 @@ async def _ejecutar_plan(
         texto = encabezado + f"\n📊 **Total: {total}**"
         if resumen:
             texto += f" ({resumen})"
-        await update.message.reply_text(texto + "\n", parse_mode="Markdown")
+        await _reply(update, texto + "\n", parse_mode="Markdown")
         return
 
     if intencion == "huecos":
@@ -677,7 +701,7 @@ async def _ejecutar_plan(
                 "\n❌ Para consultar huecos necesito oficina y tipo "
                 "(ej: `/consulta huecos de MEMO en OTIC`)."
             )
-            await update.message.reply_text(texto, parse_mode="Markdown")
+            await _reply(update, texto, parse_mode="Markdown")
             return
         resultado = await detectar_huecos_correlativo(oficina, tipo)
         if resultado["total_registrados"] == 0:
@@ -697,7 +721,7 @@ async def _ejecutar_plan(
                     texto += f" ... y {len(huecos) - 20} más"
             else:
                 texto += "\n✅ Numeración completa."
-        await update.message.reply_text(texto, parse_mode="Markdown")
+        await _reply(update, texto, parse_mode="Markdown")
         return
 
     if numeros:
@@ -706,9 +730,9 @@ async def _ejecutar_plan(
             texto = encabezado + "\n📄 **Documentos encontrados:**\n\n"
             for i, doc in enumerate(docs, start=1):
                 texto += _fmt_doc_line(doc, i)
-            await update.message.reply_text(texto, parse_mode="Markdown")
+            await _reply(update, texto, parse_mode="Markdown")
         else:
-            await update.message.reply_text(
+            await _reply(update, 
                 encabezado + "\n📭 No hay documentos con esos números de correlativo.",
                 parse_mode="Markdown",
             )
@@ -716,7 +740,7 @@ async def _ejecutar_plan(
 
     if intencion == "buscar" and not filtros.get("search"):
         texto = encabezado + "\n❌ No pude identificar el término a buscar. Ej: `/consulta busca presupuesto`."
-        await update.message.reply_text(texto, parse_mode="Markdown")
+        await _reply(update, texto, parse_mode="Markdown")
         return
 
     await _listar_documentos(
@@ -733,7 +757,7 @@ async def consulta_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     args = context.args
     if not args:
-        await update.message.reply_text(
+        await _reply(update, 
             "Uso: `/consulta <pregunta>` (la IA decide cómo buscar)\n"
             "Ejemplos:\n"
             "• `/consulta cual es el ultimo memo registrado`\n"
@@ -754,14 +778,14 @@ async def consulta_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         from bot.core.backend_client import planificar_consulta
         plan = await planificar_consulta(pregunta)
         if not plan.get("en_ambito"):
-            await update.message.reply_text(_mensaje_fuera_ambito(), parse_mode="Markdown")
+            await _reply(update, _mensaje_fuera_ambito(), parse_mode="Markdown")
             return
         await _ejecutar_plan(update, context, args, plan)
         return
     except Exception as e:
         logger.warning(f"consulta_ia_no_disponible: {e}; se usan reglas basicas")
         try:
-            await update.message.reply_text(
+            await _reply(update, 
                 "⚙️ _IA no disponible; modo básico activado._", parse_mode="Markdown"
             )
         except Exception:
@@ -886,7 +910,7 @@ async def consulta_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         es_consulta_documentos = any(kw in pregunta for kw in DOCUMENT_KEYWORDS)
 
         if not es_consulta_documentos:
-            await update.message.reply_text(_mensaje_fuera_ambito(), parse_mode="Markdown")
+            await _reply(update, _mensaje_fuera_ambito(), parse_mode="Markdown")
             return
 
         # Detectar oficina (sigla o alias) en la pregunta
@@ -969,18 +993,18 @@ async def consulta_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if len(docs) > 10:
                     respuesta += f"... y {len(docs) - 10} más"
 
-            await update.message.reply_text(respuesta, parse_mode="Markdown")
+            await _reply(update, respuesta, parse_mode="Markdown")
             return
 
         # Para consultas de huecos/faltantes en correlativos
         if is_gaps:
             if not oficina:
                 respuesta = "❌ Necesitas especificar una oficina (ej: OTIC, OGH, Presidencia, etc.)"
-                await update.message.reply_text(respuesta, parse_mode="Markdown")
+                await _reply(update, respuesta, parse_mode="Markdown")
                 return
             if not tipo:
                 respuesta = "❌ Necesitas especificar un tipo de documento (MEMO, OFICIO, INFORME, NOTA, etc.)"
-                await update.message.reply_text(respuesta, parse_mode="Markdown")
+                await _reply(update, respuesta, parse_mode="Markdown")
                 return
             
             from bot.core.backend_client import detectar_huecos_correlativo
@@ -1022,7 +1046,7 @@ async def consulta_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 else:
                     respuesta += "✅ No hay huecos en la numeración."
             
-            await update.message.reply_text(respuesta, parse_mode="Markdown")
+            await _reply(update, respuesta, parse_mode="Markdown")
             return
 
         # Para consultas de conteo: usar return_count=True para obtener total del backend
@@ -1043,7 +1067,7 @@ async def consulta_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 respuesta += " este mes"
             respuesta += "\n"
 
-            await update.message.reply_text(respuesta, parse_mode="Markdown")
+            await _reply(update, respuesta, parse_mode="Markdown")
             return
 
         # Consulta de listado normal
@@ -1051,7 +1075,7 @@ async def consulta_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     except Exception as e:
         logger.error(f"Error en consulta_command: {e}")
-        await update.message.reply_text("❌ Error procesando consulta")
+        await _reply(update, "❌ Error procesando consulta")
 
 
 async def huecos_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1066,7 +1090,7 @@ async def huecos_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     args = context.args
     if len(args) < 2:
-        await update.message.reply_text(
+        await _reply(update, 
             "Uso: `/huecos <oficina> <tipo>`\n"
             "Ej: `/huecos OTIC MEMO`\n"
             "Detecta números faltantes en la secuencia de correlativos.",
@@ -1079,7 +1103,7 @@ async def huecos_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Validar tipo
     from bot.core.backend_client import TIPOS_VALIDOS
     if tipo not in TIPOS_VALIDOS:
-        await update.message.reply_text(
+        await _reply(update, 
             f"❌ Tipo inválido. Tipos válidos: {', '.join(TIPOS_VALIDOS)}",
             parse_mode="Markdown"
         )
@@ -1088,7 +1112,7 @@ async def huecos_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         from bot.core.backend_client import detectar_huecos_correlativo
         
-        await update.message.reply_text(f"🔍 Analizando huecos en {oficina} - {tipo}...")
+        await _reply(update, f"🔍 Analizando huecos en {oficina} - {tipo}...")
         
         resultado = await detectar_huecos_correlativo(oficina, tipo)
         
@@ -1098,7 +1122,7 @@ async def huecos_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         correlativos = resultado["correlativos_registrados"]
         
         if total == 0:
-            await update.message.reply_text(
+            await _reply(update, 
                 f"📭 No hay correlativos registrados para {oficina} - {tipo}",
                 parse_mode="Markdown"
             )
@@ -1127,11 +1151,11 @@ async def huecos_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             for c in correlativos[-5:]:
                 texto += f"• `{c}`\n"
         
-        await update.message.reply_text(texto, parse_mode="Markdown")
+        await _reply(update, texto, parse_mode="Markdown")
         
     except Exception as e:
         logger.error(f"Error en huecos_command: {e}")
-        await update.message.reply_text("❌ Error analizando huecos")
+        await _reply(update, "❌ Error analizando huecos")
 
 
 async def paginacion_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1177,7 +1201,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # Validar tipo
         allowed = settings.ALLOWED_MIME_TYPES.split(",")
         if mime_type not in allowed:
-            await message.reply_text(
+            await _reply(update, 
                 f"❌ Tipo de archivo no soportado: {mime_type}\n"
                 f"Formatos permitidos: {', '.join(allowed)}"
             )
@@ -1187,7 +1211,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     # Mensaje de procesando (best-effort: si Telegram tarda, NO abortar el documento)
     try:
-        status_msg = await message.reply_text("📥 Descargando archivo...")
+        status_msg = await _reply(update, "📥 Descargando archivo...")
     except Exception as e:
         logger.warning(f"No se pudo enviar mensaje de estado inicial: {e}")
         status_msg = None
@@ -1287,7 +1311,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 # El preview no se pudo editar: avisar en mensaje nuevo
                 logger.error("No se pudo mostrar el preview; el documento SI fue procesado")
                 try:
-                    await message.reply_text(
+                    await _reply(update, 
                         f"✅ Documento procesado (correlativo detectado: {result['data'].get('correlativo', '?')}).\n"
                         f"⚠️ No se pudo mostrar el menú de validación: responde a ESTE mensaje con 'ok' para aprobarlo.",
                     )
@@ -1295,7 +1319,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     pass
         else:
             try:
-                await message.reply_text(
+                await _reply(update, 
                     preview_text,
                     reply_markup=keyboard,
                     parse_mode="Markdown"
@@ -1484,7 +1508,7 @@ async def show_correction_menu(target, context: ContextTypes.DEFAULT_TYPE, pendi
         await target.edit_message_text(text, reply_markup=markup, parse_mode="Markdown")
     elif hasattr(target, 'message') and hasattr(target.message, 'reply_text'):
         # Es un Update con message
-        await target.message.reply_text(text, reply_markup=markup, parse_mode="Markdown")
+        await _reply(target, text, reply_markup=markup, parse_mode="Markdown")
     elif hasattr(target, 'reply_text'):
         # Es un Message directo
         await target.reply_text(text, reply_markup=markup, parse_mode="Markdown")
@@ -1546,13 +1570,13 @@ async def handle_correction_text(update: Update, context: ContextTypes.DEFAULT_T
     new_value = update.message.text.strip()
     
     if not field:
-        await update.message.reply_text("❌ Error: no hay campo en edición")
+        await _reply(update, "❌ Error: no hay campo en edición")
         return
     
     # Validar según campo
     validated_value = validate_field(field, new_value)
     if validated_value is None:
-        await update.message.reply_text(f"❌ Valor inválido para {field}. Intente de nuevo.")
+        await _reply(update, f"❌ Valor inválido para {field}. Intente de nuevo.")
         return
     
     # Actualizar en bot_data (buscar doc_key del usuario)
@@ -1567,13 +1591,13 @@ async def handle_correction_text(update: Update, context: ContextTypes.DEFAULT_T
         # Escape Markdown special characters
         safe_field = field.replace("_", "\\_").replace("*", "\\*").replace("`", "\\`")
         safe_value = str(validated_value).replace("_", "\\_").replace("*", "\\*").replace("`", "\\`")
-        await update.message.reply_text(f"✅ Campo **{safe_field}** actualizado a: `{safe_value}`", parse_mode="Markdown")
+        await _reply(update, f"✅ Campo **{safe_field}** actualizado a: `{safe_value}`", parse_mode="Markdown")
         
         # Mostrar menú de corrección nuevamente para continuar editando o terminar
         pending = context.bot_data[doc_key]
         await show_correction_menu(update, context, pending, doc_key)
     else:
-        await update.message.reply_text("❌ No se encontró documento en edición")
+        await _reply(update, "❌ No se encontró documento en edición")
     
     context.user_data["awaiting_correction"] = False
     context.user_data.pop(CORRECTION_FIELD_KEY, None)

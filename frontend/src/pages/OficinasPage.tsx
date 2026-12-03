@@ -6,10 +6,13 @@ import {
   Loader2
 } from 'lucide-react'
 import { Oficina } from '../types'
+import { useAuth } from '../hooks/useAuth'
 import { LoadingSpinner } from '../components/LoadingSpinner'
 import { EmptyState } from '../components/EmptyState'
 
 export function OficinasPage() {
+  const { user } = useAuth()
+  const isAdmin = user?.role === 'ADMIN'
   const queryClient = useQueryClient()
   const [search, setSearch] = useState('')
   const [showModal, setShowModal] = useState(false)
@@ -51,13 +54,22 @@ export function OficinasPage() {
   })
 
   const deleteMutation = useMutation({
-    mutationFn: async (id: string) => {
-      await api.delete(`/oficinas/${id}`)
+    mutationFn: async ({ id, permanent }: { id: string; permanent: boolean }) => {
+      await api.delete(`/oficinas/${id}`, { params: permanent ? { permanent: true } : undefined })
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['oficinas'] })
     },
   })
+
+  const handleDelete = async (id: string) => {
+    if (!confirm('¿Eliminar esta oficina?')) return
+    const permanent = confirm(
+      '¿Eliminar PERMANENTEMENTE? Esta acción no se puede deshacer.\n\n' +
+      'Aceptar = borrado permanente | Cancelar = solo desactivar (borrado normal).'
+    )
+    await deleteMutation.mutateAsync({ id, permanent })
+  }
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
@@ -104,10 +116,12 @@ export function OficinasPage() {
           <h1 className="text-2xl font-bold text-heading">Oficinas</h1>
           <p className="text-muted mt-1">Catálogo de oficinas y dependencias</p>
         </div>
-        <button onClick={openCreate} className="btn-primary flex items-center gap-2">
-          <Plus className="w-4 h-4" />
-          Nueva Oficina
-        </button>
+        {isAdmin && (
+          <button onClick={openCreate} className="btn-primary flex items-center gap-2">
+            <Plus className="w-4 h-4" />
+            Nueva Oficina
+          </button>
+        )}
       </div>
 
       {/* Búsqueda */}
@@ -135,7 +149,7 @@ export function OficinasPage() {
                 <th className="px-4 py-3 text-left text-xs font-medium text-muted uppercase">Sigla</th>
                 <th className="px-4 py-3 text-left text-xs font-medium text-muted uppercase">Nombre</th>
                 <th className="px-4 py-3 text-left text-xs font-medium text-muted uppercase">Estado</th>
-                <th className="px-4 py-3 text-left text-xs font-medium text-muted uppercase">Acciones</th>
+                {isAdmin && <th className="px-4 py-3 text-left text-xs font-medium text-muted uppercase">Acciones</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-default">
@@ -150,35 +164,37 @@ export function OficinasPage() {
                       {oficina.activa ? 'Activa' : 'Inactiva'}
                     </span>
                   </td>
-                  <td className="px-4 py-3">
-                    <div className="flex items-center gap-1">
-                      <button
-                        onClick={() => openEdit(oficina)}
-                        className="p-2 rounded-lg btn-ghost"
-                        aria-label="Editar"
-                      >
-                        <Edit className="w-4 h-4" />
-                      </button>
-                      <button
-                        onClick={() => deleteMutation.mutate(oficina.sigla)}
-                        disabled={deleteMutation.isPending}
-                        className="p-2 rounded-lg btn-ghost text-red-600 dark:text-red-400 hover:text-red-700 dark:hover:text-red-300"
-                        aria-label="Eliminar"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </td>
+                  {isAdmin && (
+                    <td className="px-4 py-3">
+                      <div className="flex items-center gap-1">
+                        <button
+                          onClick={() => openEdit(oficina)}
+                          className="p-2 rounded-lg btn-ghost"
+                          aria-label="Editar"
+                        >
+                          <Edit className="w-4 h-4" />
+                        </button>
+                        <button
+                          onClick={() => handleDelete(oficina.sigla)}
+                          disabled={deleteMutation.isPending}
+                          className="p-2 rounded-lg btn-ghost text-red-600 dark:text-red-400 hover:text-red-700 dark:hover:text-red-300"
+                          aria-label="Eliminar"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </td>
+                  )}
                 </tr>
               ))}
               {!filteredOficinas.length && (
                 <tr>
-                  <td colSpan={4} className="px-4 py-12 text-center">
+                  <td colSpan={isAdmin ? 4 : 3} className="px-4 py-12 text-center">
                     <EmptyState
                       icon={Building2}
                       title="No hay oficinas"
-                      description={search ? 'No se encontraron oficinas con ese filtro' : 'Comience creando la primera oficina'}
-                      action={<button onClick={openCreate} className="btn-primary">Crear oficina</button>}
+                      description={search ? 'No se encontraron oficinas con ese filtro' : (isAdmin ? 'Comience creando la primera oficina' : 'No hay oficinas registradas')}
+                      action={isAdmin ? <button onClick={openCreate} className="btn-primary">Crear oficina</button> : undefined}
                     />
                   </td>
                 </tr>
