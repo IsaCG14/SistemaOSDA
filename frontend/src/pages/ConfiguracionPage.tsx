@@ -86,10 +86,6 @@ export function ConfiguracionPage() {
 
 function GeneralSettings() {
   const [settings, setSettings] = useState({
-    sitio_nombre: 'Secretaría',
-    sitio_url: 'https://docs.corposcentro.local',
-    zona_horaria: 'America/Caracas',
-    idioma: 'es',
     tamano_maximo_subida: 10,
     tipos_permitidos: 'image/jpeg,image/png,application/pdf',
     retencion_dias: 0,
@@ -151,42 +147,6 @@ function GeneralSettings() {
           Configuración guardada correctamente
         </div>
       )}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div>
-          <label className="label">Nombre del sitio</label>
-          <input
-            name="sitio_nombre"
-            value={settings.sitio_nombre}
-            onChange={handleChange}
-            className="input"
-          />
-        </div>
-        <div>
-          <label className="label">URL del sitio</label>
-          <input
-            name="sitio_url"
-            value={settings.sitio_url}
-            onChange={handleChange}
-            className="input"
-            type="url"
-          />
-        </div>
-        <div>
-          <label className="label">Zona horaria</label>
-          <select name="zona_horaria" value={settings.zona_horaria} onChange={handleChange} className="input">
-            <option value="America/Caracas">America/Caracas (GMT-4)</option>
-            <option value="America/Bogota">America/Bogota (GMT-5)</option>
-            <option value="UTC">UTC</option>
-          </select>
-        </div>
-        <div>
-          <label className="label">Idioma</label>
-          <select name="idioma" value={settings.idioma} onChange={handleChange} className="input">
-            <option value="es">Español</option>
-            <option value="en">English</option>
-          </select>
-        </div>
-      </div>
 
       <div className="border-t border-default pt-6">
         <h3 className="text-lg font-semibold text-heading mb-4">Carga de Archivos</h3>

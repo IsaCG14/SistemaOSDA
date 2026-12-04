@@ -93,10 +93,6 @@ class DocumentoResponse(BaseModel):
 
 
 class ConfiguracionGeneral(BaseModel):
-    sitio_nombre: str
-    sitio_url: str
-    zona_horaria: str
-    idioma: str
     tamano_maximo_subida: int
     tipos_permitidos: str
     retencion_dias: int
@@ -1155,10 +1151,6 @@ async def get_configuracion(
         if not fila:
             return {
                 "id": 1,
-                "sitio_nombre": "Secretaría",
-                "sitio_url": "https://docs.corposcentro.local",
-                "zona_horaria": "America/Caracas",
-                "idioma": "es",
                 "tamano_maximo_subida": 10,
                 "tipos_permitidos": "image/jpeg,image/png,application/pdf",
                 "retencion_dias": 0,
@@ -1167,14 +1159,10 @@ async def get_configuracion(
 
         return {
             "id": fila[0],
-            "sitio_nombre": fila[1],
-            "sitio_url": fila[2],
-            "zona_horaria": fila[3],
-            "idioma": fila[4],
-            "tamano_maximo_subida": fila[5],
-            "tipos_permitidos": fila[6],
-            "retencion_dias": fila[7],
-            "bucket_storage": fila[8],
+            "tamano_maximo_subida": fila[1],
+            "tipos_permitidos": fila[2],
+            "retencion_dias": fila[3],
+            "bucket_storage": fila[4],
         }
     except HTTPException:
         raise
@@ -1201,20 +1189,14 @@ async def update_configuracion(
         ) as conn:
             with conn.cursor() as cur:
                 cur.execute("""
-                    INSERT INTO configuracion (id, sitio_nombre, sitio_url, zona_horaria, idioma,
-                        tamano_maximo_subida, tipos_permitidos, retencion_dias, bucket_storage)
-                    VALUES (1, %s, %s, %s, %s, %s, %s, %s, %s)
+                    INSERT INTO configuracion (id, tamano_maximo_subida, tipos_permitidos, retencion_dias, bucket_storage)
+                    VALUES (1, %s, %s, %s, %s)
                     ON CONFLICT (id) DO UPDATE SET
-                        sitio_nombre = EXCLUDED.sitio_nombre,
-                        sitio_url = EXCLUDED.sitio_url,
-                        zona_horaria = EXCLUDED.zona_horaria,
-                        idioma = EXCLUDED.idioma,
                         tamano_maximo_subida = EXCLUDED.tamano_maximo_subida,
                         tipos_permitidos = EXCLUDED.tipos_permitidos,
                         retencion_dias = EXCLUDED.retencion_dias,
-                        bucket_storage = EXCLUDED.bucket_storage,
+                        bucket_storage = EXCLUDED.bucket_storage
                 """, (
-                    datos.sitio_nombre, datos.sitio_url, datos.zona_horaria, datos.idioma,
                     datos.tamano_maximo_subida, datos.tipos_permitidos,
                     datos.retencion_dias, datos.bucket_storage,
                 ))
